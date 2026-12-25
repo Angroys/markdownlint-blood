@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: MIT
+// Follows markdownlint, Copyright (c) David Anson.
+
+/// Lints a text: front matter, comments that switch rules, and the rules themselves.
+namespace mdlint
+
+/// Which rules run, which of them only warn, and their options.
+struct Plan {
+    on: u64
+    warn: u64
+    opts: Vec<Value>
+}
+
+fn all_rules() -> u64 { (1 << RULES.len) - 1 }
+
+fn same_name(a: [u8], b: [u8]) -> bool { a.len == b.len && same_word(a, b, true) }
+
+/// Whether a list of names, with spaces between them, has a name.
+fn listed(list: str, name: [u8]) -> bool {
+    let p: u64 = 0
+    let l = raw(list)
+    while p < l.len {
+        let e = p
+        while e < l.len && l[e] != ' ' { e += 1 }
+        if same_name(l[p..e], name) { return true }
+        p = e + 1
+    }
+    false
+}
+
+/// The rules with a name, an alias or a tag, as bits.
+fn rules_named(name: [u8]) -> u64 {
+    let out: u64 = 0
+    for i in 0..RULES.len {
+        if same_name(RULES[i].id, name) || listed(RULES[i].names, name) || listed(RULES[i].tags, name) { out |= 1 << i }
+    }
+    out
+}
+
+fn Plan.new(config: Value) -> Plan {
+    let p = Plan { on: all_rules(), warn: 0, opts: [] }
+    for _ in 0..RULES.len { p.opts.push(.Null) }
+    let .Map(m) = config else { return p }
+    for e in m {
+        if same_name(e.key, b"default") {
+            if !e.value.is_true() { p.on = 0 }
+            if is_warning(e.value) { p.warn = all_rules() }
+            break
+        }
+    }
+    for e in m {
+        let bits = rules_named(e.key)
+        if bits == 0 { continue }
+        let on = e.value.is_true()
+        let warn = is_warning(e.value)
+        if e.value is .Map(_) {
+            if e.value.get("enabled") is .Some(v) { on = v.is_true() }
+            if e.value.get("severity") is .Some(v) { warn = is_warning(v) }
+        }
+        p.on = if on { p.on | bits } else { p.on & ~bits }
+        p.warn = if warn { p.warn | bits } else { p.warn & ~bits }
+        for i in 0..RULES.len { if bits >> i & 1 == 1 { p.opts[i] = e.value.clone() } }
+    }
+    p
+}
+
+fn is_warning(v: Value) -> bool { if v is .Str(s) { s == "warning" } else { false } }
+
+/// Ends lines with `\n` alone and leaves out the byte order mark.
+fn normalize(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let bom = starts(s.view_of(), b"\xef\xbb\xbf")
+    if !bom && find(s.view_of(), b"\r", 0).is_none() { return s }
+    let out = std.bytes.Bytes.new()
+    let p: u64 = if bom { 3 } else { 0 }
+    while p < s.len() {
+        let c = s.byte(p)
+        p += 1
+        if c == '\r' {
+            if p < s.len() && s.byte(p) == '\n' { p += 1 }
+            c = '\n'
+        }
+        out.push_byte(c)
+    }
+    out
+}
+
+/// How many bytes front matter takes at the start of the text.
+fn front_len(t: [u8]) -> u64 {
+    if t.len < 3 { return 0 }
+    let mark: u64 = if t[0] == '{' { 1 } else { 3 }
+    if t[0] != '-' && t[0] != '+' && t[0] != '{' { return 0 }
+    if mark == 3 && (t[1] != t[0] || t[2] != t[0]) { return 0 }
+    let p = mark
+    while p < t.len && t[p] != '\n' {
+        if !plain_space(t[p]) { return 0 }
+        p += 1
+    }
+    let close: u8 = if t[0] == '{' { '}' } else { t[0] }
+    while p < t.len {
+        p += 1
+        if p + mark > t.len { return 0 }
+        let same = true
+        let dots = t[0] == '+'
+        for i in 0..mark {
+            if t[p + i] != close { same = false }
+            if t[p + i] != '.' { dots = false }
+        }
+        if same || dots {
+            // Empty lines after it belong to it.
+            let e = p + mark
+            let end: u64 = 0
+            while e < t.len && plain_space(t[e]) {
+                e += 1
+                if t[e - 1] == '\n' { end = e }
+            }
+            if e == t.len { return e }
+            if end > 0 { return end }
+        }
+        while p < t.len && t[p] != '\n' { p += 1 }
+    }
+    0
+}
+
+/// What a comment asks for.
+@derive(Copy, Eq)
+enum Act { Disable, Enable, Capture, Restore, DisableFile, EnableFile, DisableLine, DisableNextLine, ConfigureFile }
+
+struct Comment {
+    act: Act
+    line: u64
+    /// Where its words stand in the text.
+    from: u64
+    to: u64
+}
+
+/// Reads the word after `markdownlint-` up to white space or the comment's end.
+fn action(t: [u8], p: u64) -> Option<(Act, u64)> {
+    let e = p
+    while e < t.len && (std.text.is_ascii_alpha(t[e]) || (t[e] == '-' && !starts(t[e..], b"-->"))) { e += 1 }
+    if e >= t.len || (space_at(t, e) == 0 && !starts(t[e..], b"-->")) { return .None }
+    let word = std.text.lower(copy(t[p..e]))
+    let act = match word {
+        "disable" => Act.Disable
+        "enable" => Act.Enable
+        "capture" => Act.Capture
+        "restore" => Act.Restore
+        "disable-file" => Act.DisableFile
+        "enable-file" => Act.EnableFile
+        "disable-line" => Act.DisableLine
+        "disable-next-line" => Act.DisableNextLine
+        "configure-file" => Act.ConfigureFile
+        _ => { return .None }
+    }
+    .Some((act, e))
+}
+
+/// Finds comments that switch rules. In lines, a comment must end on its line.
+fn comments(t: [u8], by_line: bool) -> Vec<Comment> {
+    let out: Vec<Comment> = []
+    let line: u64 = 1
+    let seen: u64 = 0
+    let p: u64 = 0
+    while find(t, b"<!--", p) is .Some(a) {
+        p = a + 4
+        let w = p
+        while w < t.len {
+            let n = space_at(t, w)
+            if n == 0 || (by_line && t[w] == '\n') { break }
+            w += n
+        }
+        if t.len - w < 13 || !same_word(t[w..w + 13], b"markdownlint-", true) { continue }
+        let .Some(x) = action(t, w + 13) else { continue }
+        let end = find(t, b"-->", x.1) ?? t.len
+        let stop = x.1
+        while stop < t.len && t[stop] != '\n' { stop += 1 }
+        if end == t.len || (by_line && end > stop) {
+            if !by_line { break }
+            p = stop
+            continue
+        }
+        while seen < a {
+            if t[seen] == '\n' { line += 1 }
+            seen += 1
+        }
+        out.push(Comment { act: x.0, line, from: x.1, to: end })
+        p = x.1
+    }
+    out
+}
+
+/// Switches the rules that a comment names, or all of them.
+fn switch(t: [u8], c: Comment, state: u64) -> u64 {
+    let words = trim(t[c.from..c.to])
+    let bits: u64 = 0
+    if words.len == 0 { bits = all_rules() }
+    let p: u64 = 0
+    while p < words.len {
+        let e = p
+        while e < words.len && space_at(words, e) == 0 { e += 1 }
+        bits |= rules_named(words[p..e])
+        p = e
+        while p < words.len && space_at(words, p) > 0 { p += space_at(words, p) }
+    }
+    if c.act == .Enable || c.act == .EnableFile { state | bits } else { state & ~bits }
+}
+
+/// The rules that run on each line, from 1.
+fn switches(t: [u8], list: [Comment], lines: u64, on: u64) -> Vec<u64> {
+    let state = on
+    for c in list { if c.act == .EnableFile || c.act == .DisableFile { state = switch(t, c, state) } }
+    // Without a capture, a restore goes back to what the configuration says.
+    let kept = on
+    let out: Vec<u64> = Vec.with_capacity(lines + 2)
+    out.push(0)
+    let k: u64 = 0
+    for i in 1..lines + 1 {
+        while k < list.len && list[k].line == i {
+            let c = list[k]
+            match c.act {
+                .Capture => { kept = state }
+                .Restore => { state = kept }
+                .Enable | .Disable => { state = switch(t, c, state) }
+                _ => ()
+            }
+            k += 1
+        }
+        out.push(state)
+    }
+    out.push(0)
+    for c in list {
+        if c.act == .DisableLine { out[c.line] = switch(t, c, out[c.line]) }
+        if c.act == .DisableNextLine { out[c.line + 1] = switch(t, c, out[c.line + 1]) }
+    }
+    out
+}
+
+/// Lints a text and gives the problems by rule and line.
+pub fn lint(name: str, move text: std.bytes.Bytes, config: Value) -> Vec<Problem> fails { Invalid } {
+    if !std.bytes.is_valid_utf8(text.view_of()) { text = std.bytes.Bytes.from_vec(std.bytes.of_str(std.text.from_utf8_lossy(text.view_of()))) }
+    let src = normalize(move text)
+    let plan: Option<Plan> = .None
+    let list: Vec<Comment> = []
+    if find(src.view_of(), b"<!--", 0).is_some() {
+        let own = config.clone()
+        let changed = false
+        for c in comments(src.view_of(), false) {
+            if c.act != .ConfigureFile { continue }
+            let part = parse_config(copy(src.view_range(c.from, c.to)))
+            if part is .Some(.Map(m)) {
+                for e in m { own.set(e.key, e.value.clone()) }
+                changed = true
+            }
+        }
+        if changed { plan = .Some(Plan.new(own)) }
+        list = comments(src.view_of(), true)
+    }
+    let p = plan ?? Plan.new(config)
+    let lines: u64 = 1
+    for b in src.view_of() { if b == '\n' { lines += 1 } }
+    let on = switches(src.view_of(), list, lines, p.on)
+    let any: u64 = 0
+    for x in on { any |= x }
+    let front: Vec<str> = []
+    let n = front_len(src.view_of())
+    if n > 0 {
+        let begin = line_starts(src.view_range(0, n))
+        for i in 1..begin.len() + 1 { front.push(copy(cut(src.view_range(0, n), begin.view_of(), i))) }
+        if front.len() > 0 && front[front.len() - 1].len() == 0 { front.truncate(front.len() - 1) }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(src.view_of()[n..])
+        src = move rest
+    }
+    let r = Report { on: move on, name: name.clone() }
+    if any == 0 { return [] }
+    let d = Doc.new(move src, move front)
+    for i in 0..RULES.len {
+        if any >> i & 1 == 0 { continue }
+        r.rule = i
+        r.warning = p.warn >> i & 1 == 1
+        let first = r.found.len()
+        run_rule(d, Opts { map: p.opts[i].clone() }, mut r)?
+        // Rules go over a document in more than one order.
+        for k in first + 1..r.found.len() {
+            if r.found[k].line < r.found[k - 1].line {
+                r.found.sort_by { a, b => a.rule.cmp(b.rule).then(a.line.cmp(b.line)) }
+                break
+            }
+        }
+    }
+    r.found
+}
+
+fn run_rule(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    match RULES[r.rule].id {
+        "MD001" => md001(d, o, mut r)?
+        "MD003" => md003(d, o, mut r)?
+        "MD004" => md004(d, o, mut r)?
+        "MD005" => md005(d, o, mut r)?
+        "MD007" => md007(d, o, mut r)?
+        "MD009" => md009(d, o, mut r)?
+        "MD010" => md010(d, o, mut r)?
+        "MD011" => md011(d, o, mut r)?
+        "MD012" => md012(d, o, mut r)?
+        "MD013" => md013(d, o, mut r)?
+        "MD014" => md014(d, o, mut r)?
+        "MD018" => md018(d, o, mut r)?
+        "MD019" => md019(d, o, mut r)?
+        "MD020" => md020(d, o, mut r)?
+        "MD021" => md021(d, o, mut r)?
+        "MD022" => md022(d, o, mut r)?
+        "MD023" => md023(d, o, mut r)?
+        "MD024" => md024(d, o, mut r)?
+        "MD025" => md025(d, o, mut r)?
+        "MD026" => md026(d, o, mut r)?
+        "MD027" => md027(d, o, mut r)?
+        "MD028" => md028(d, o, mut r)?
+        "MD029" => md029(d, o, mut r)?
+        "MD030" => md030(d, o, mut r)?
+        "MD031" => md031(d, o, mut r)?
+        "MD032" => md032(d, o, mut r)?
+        "MD033" => md033(d, o, mut r)?
+        "MD034" => md034(d, o, mut r)?
+        "MD035" => md035(d, o, mut r)?
+        "MD036" => md036(d, o, mut r)?
+        "MD037" => md037(d, o, mut r)?
+        "MD038" => md038(d, o, mut r)?
+        "MD039" => md039(d, o, mut r)?
+        "MD040" => md040(d, o, mut r)?
+        "MD041" => md041(d, o, mut r)?
+        "MD042" => md042(d, o, mut r)?
+        "MD043" => md043(d, o, mut r)?
+        "MD044" => md044(d, o, mut r)?
+        "MD045" => md045(d, o, mut r)?
+        "MD046" => md046(d, o, mut r)?
+        "MD047" => md047(d, o, mut r)?
+        "MD048" => md048(d, o, mut r)?
+        "MD049" => md049(d, o, mut r)?
+        "MD050" => md050(d, o, mut r)?
+        "MD051" => md051(d, o, mut r)?
+        "MD052" => md052(d, o, mut r)?
+        "MD053" => md053(d, o, mut r)?
+        "MD054" => md054(d, o, mut r)?
+        "MD055" => md055(d, o, mut r)?
+        "MD056" => md056(d, o, mut r)?
+        "MD058" => md058(d, o, mut r)?
+        "MD059" => md059(d, o, mut r)?
+        "MD060" => md060(d, o, mut r)?
+        _ => ()
+    }
+}

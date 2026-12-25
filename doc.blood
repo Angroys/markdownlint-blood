@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: MIT
+// Follows markdownlint's helpers, Copyright (c) David Anson.
+
+/// A document ready for the rules, and what they find in it.
+namespace mdlint
+
+/// Where a label is used: line and column from 0, and length in UTF-16 units.
+@derive(Copy)
+struct Use {
+    line: u32
+    column: u32
+    len: u32
+}
+
+struct Label {
+    name: str
+    uses: Vec<Use>
+}
+
+/// Labels in the order in which they first appear.
+struct Labels {
+    list: Vec<Label> = []
+    index: Map<str, u64> = []
+}
+
+fn Labels.add(mut l: Labels, name: str, use_: Use) {
+    if l.index.get_cloned(name) is .Some(i) {
+        l.list[i].uses.push(use_)
+        return
+    }
+    l.index.insert(name.clone(), l.list.len())
+    l.list.push(Label { name: name.clone(), uses: [use_] })
+}
+
+struct Def {
+    name: str
+    line: u32
+    target: str
+    twice: bool
+}
+
+/// Links by reference and their definitions.
+struct Links {
+    refs: Labels
+    shorts: Labels
+    defs: Vec<Def>
+    index: Map<str, u64>
+    /// Lines, from 0, that belong to definitions.
+    lines: Vec<bool>
+}
+
+pub struct Doc {
+    pub src: std.bytes.Bytes
+    pub starts: Vec<u32>
+    pub toks: Vec<Tok>
+    /// The text with cleared comments, if it differs.
+    pub clear: std.bytes.Bytes
+    pub clear_starts: Vec<u32>
+    /// UTF-16 units before every 64th byte. Empty if the text is ASCII.
+    pub marks: Vec<u32>
+    /// The lines of front matter.
+    pub front: Vec<str>
+    /// By line from 1: whether it is in a code block, and in code, HTML or math.
+    pub code: Vec<bool>
+    pub skip: Vec<bool>
+    pub heads: Vec<u32>
+    pub lists: Vec<u32>
+    pub prefixes: Vec<u32>
+    links: Links
+}
+
+/// Makes a document of text whose lines end in `\n`, without its front matter.
+pub fn Doc.new(move src: std.bytes.Bytes, move front: Vec<str>) -> Doc {
+    let begin = line_starts(src.view_of())
+    let toks = parse(src.view_of(), begin.view_of())
+    let clear = clear_comments(src.view_of())
+    let clear_starts: Vec<u32> = []
+    if clear.len() > 0 { clear_starts = line_starts(clear.view_of()) }
+    let marks = unit_marks(src.view_of())
+    let n = begin.len() + 2
+    let d = Doc {
+        src: move src, starts: begin, toks, clear, clear_starts, marks, front: move front, code: flags(n), skip: flags(n), heads: [], lists: [], prefixes: []
+        links: Links { refs: Labels {}, shorts: Labels {}, defs: [], index: Map.new(), lines: [] }
+    }
+    for i in 1..d.toks.len() {
+        let t = d.toks[i]
+        if t.html { continue }
+        match t.kind {
+            .CodeFenced | .CodeIndented => {
+                mark(mut d.code, t.line, t.end_line)
+                mark(mut d.skip, t.line, t.end_line)
+            }
+            .HtmlFlow | .MathFlow => { mark(mut d.skip, t.line, t.end_line) }
+            .AtxHeading | .SetextHeading => { d.heads.push(i.to_u32()) }
+            .ListOrdered | .ListUnordered => { d.lists.push(i.to_u32()) }
+            .BlockQuotePrefix | .LinePrefix => { d.prefixes.push(i.to_u32()) }
+            _ => ()
+        }
+    }
+    d.links = d.find_links()
+    d
+}
+
+fn flags(n: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(false) }
+    v
+}
+
+fn mark(mut v: Vec<bool>, from: u32, to: u32) {
+    let i = from.to_u64()
+    while i <= to.to_u64() && i < v.len() {
+        v[i] = true
+        i += 1
+    }
+}
+
+pub fn Doc.count(d: Doc) -> u64 { d.starts.len() }
+
+/// Line `n`, from 1, with cleared comments. Empty past the ends.
+pub fn Doc.line(d: Doc, n: u64) -> [u8] {
+    if d.clear_starts.len() > 0 { cut(d.clear.view_of(), d.clear_starts.view_of(), n) } else { cut(d.src.view_of(), d.starts.view_of(), n) }
+}
+
+fn cut(t: [u8], begin: [u32], n: u64) -> [u8] {
+    if n == 0 || n > begin.len { return t[..0] }
+    let a = begin[n - 1].to_u64()
+    let b = if n < begin.len { begin[n].to_u64() - 1 } else { t.len }
+    t[a..b]
+}
+
+/// The source of a token.
+pub fn Doc.text(d: Doc, i: u32) -> [u8] {
+    let t = d.toks[i.to_u64()]
+    d.src.view_range(t.start.to_u64(), t.end.to_u64())
+}
+
+/// The column of a place in the source, from 1.
+fn Doc.column(d: Doc, line: u32, at: u32) -> i64 {
+    let a = d.starts[line.to_u64() - 1]
+    if d.marks.len() == 0 { return (at - a).to_i64() + 1 }
+    (d.units_before(at) - d.units_before(a)).to_i64() + 1
+}
+
+fn Doc.units_before(d: Doc, at: u32) -> u64 {
+    let k = at.to_u64() / 64
+    d.marks[k].to_u64() + units(d.src.view_range(k * 64, at.to_u64()))
+}
+
+fn unit_marks(t: [u8]) -> Vec<u32> {
+    let ascii = true
+    for c in t { if c >= 128 { ascii = false } }
+    if ascii { return [] }
+    let out: Vec<u32> = Vec.with_capacity(t.len / 64 + 1)
+    let n: u32 = 0
+    for i in 0..t.len {
+        if i % 64 == 0 { out.push(n) }
+        if t[i] & 0xc0 != 0x80 { n += if t[i] >= 0xf0 { 2 } else { 1 } }
+    }
+    if t.len % 64 == 0 { out.push(n) }
+    out
+}
+
+/// Where a place of the source is in its line with cleared comments.
+fn Doc.place(d: Doc, line: u32, at: u32) -> u64 {
+    if d.clear_starts.len() == 0 { return (at - d.starts[line.to_u64() - 1]).to_u64() }
+    byte_at(d.line(line.to_u64()), (d.column(line, at) - 1).to_u64())
+}
+
+fn Doc.col(d: Doc, i: u32) -> i64 { d.column(d.toks[i.to_u64()].line, d.toks[i.to_u64()].start) }
+
+fn Doc.end_col(d: Doc, i: u32) -> i64 { d.column(d.toks[i.to_u64()].end_line, d.toks[i.to_u64()].end) }
+
+fn Doc.kind(d: Doc, i: u32) -> Kind { d.toks[i.to_u64()].kind }
+
+/// The children of a token.
+fn Doc.kids(d: Doc, i: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let end = d.toks[i.to_u64()].next
+    let c = i + 1
+    while c < end {
+        out.push(c)
+        c = d.toks[c.to_u64()].next
+    }
+    out
+}
+
+/// The first child of a kind, or `NONE`.
+fn Doc.kid(d: Doc, i: u32, kind: Kind) -> u32 {
+    if i == NONE { return NONE }
+    let end = d.toks[i.to_u64()].next
+    let c = i + 1
+    while c < end {
+        if d.toks[c.to_u64()].kind == kind { return c }
+        c = d.toks[c.to_u64()].next
+    }
+    NONE
+}
+
+/// Children of a kind.
+fn Doc.kids_of(d: Doc, i: u32, kind: Kind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let end = d.toks[i.to_u64()].next
+    let c = i + 1
+    while c < end {
+        if d.toks[c.to_u64()].kind == kind { out.push(c) }
+        c = d.toks[c.to_u64()].next
+    }
+    out
+}
+
+/// All tokens of some kinds, outside HTML blocks.
+fn Doc.pick(d: Doc, kinds: [Kind]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..d.toks.len() {
+        let t = d.toks[i]
+        for k in kinds { if k == t.kind && !t.html { out.push(i.to_u32()) } }
+    }
+    out
+}
+
+/// The nearest token around `i` of one of the kinds, or `NONE`.
+fn Doc.above(d: Doc, i: u32, kinds: [Kind]) -> u32 {
+    let p = d.toks[i.to_u64()].parent
+    while p != NONE && p != 0 {
+        let k = d.toks[p.to_u64()].kind
+        for x in kinds { if x == k { return p } }
+        p = d.toks[p.to_u64()].parent
+    }
+    NONE
+}
+
+fn Doc.in_list(d: Doc, i: u32) -> bool { d.above(i, [.ListOrdered, .ListUnordered]) != NONE }
+
+fn Doc.level(d: Doc, head: u32) -> u64 {
+    for c in d.kids(head) {
+        let k = d.kind(c)
+        if k == .AtxHeadingSequence {
+            let n = d.text(c).len
+            return if n > 6 { 6 } else { n }
+        }
+        if k == .SetextHeadingLine { return if d.text(c)[0] == '-' { 2 } else { 1 } }
+    }
+    1
+}
+
+fn Doc.style(d: Doc, head: u32) -> str {
+    if d.kind(head) == .SetextHeading { return "setext" }
+    if d.kids_of(head, .AtxHeadingSequence).len() == 1 { "atx" } else { "atx_closed" }
+}
+
+fn Doc.heading_text(d: Doc, head: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    for h in d.kids(head) {
+        if d.kind(h) != .AtxHeadingText && d.kind(h) != .SetextHeadingText { continue }
+        for c in d.kids(h) {
+            if d.kind(c) == .HtmlText { continue }
+            for b in d.text(c) { out.push_byte(if b == '\n' { ' ' } else { b }) }
+        }
+    }
+    copy(trim(out.view_of()))
+}
+
+/// The name of an HTML tag and whether it closes. Empty if it isn't one.
+fn Doc.tag(d: Doc, i: u32) -> (str, bool) {
+    if d.kind(i) != .HtmlText { return ("", false) }
+    let t = d.text(i)
+    if t.len < 2 || t[1] == '!' || t[1] == '>' { return ("", false) }
+    let e: u64 = 2
+    while e < t.len && t[e] != '/' && t[e] != '>' && space_at(t, e) == 0 { e += 1 }
+    if t[1] == '/' { (copy(t[2..e]), true) } else { (copy(t[1..e]), false) }
+}
+
+fn Doc.first_line(d: Doc, i: u32) -> [u8] {
+    let t = d.text(i)
+    let e: u64 = 0
+    while e < t.len && t[e] != '\n' { e += 1 }
+    t[..e]
+}
+
+/// Whether a heading is a tab of DocFX, such as `# [Name](#tab/name)`.
+fn Doc.is_tab(d: Doc, head: u32) -> bool {
+    if head == NONE || d.kind(head) != .AtxHeading { return false }
+    let texts = d.kids_of(head, .AtxHeadingText)
+    if texts.len() != 1 { return false }
+    let kids = d.kids(texts[0])
+    if kids.len() != 1 || d.kind(kids[0]) != .Link { return false }
+    let found = d.inside(kids[0], .ResourceDestinationString)
+    found.len() == 1 && starts(d.text(found[0]), b"#tab/")
+}
+
+/// All tokens of a kind inside `i`.
+fn Doc.inside(d: Doc, i: u32, kind: Kind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in i + 1..d.toks[i.to_u64()].next { if d.kind(k) == kind { out.push(k) } }
+    out
+}
+
+/// The quote marks before a line, `n` times, as empty lines to add.
+fn Doc.quote_lines(d: Doc, line: u64, n: u64) -> str {
+    // The first prefix on the line.
+    let a: u64 = 0
+    let b = d.prefixes.len()
+    while a < b {
+        let m = (a + b) / 2
+        if d.toks[d.prefixes[m].to_u64()].line.to_u64() < line { a = m + 1 } else { b = m }
+    }
+    let s = std.bytes.Bytes.new()
+    while a < d.prefixes.len() && d.toks[d.prefixes[a].to_u64()].line.to_u64() == line {
+        s.push_bytes(d.text(d.prefixes[a]))
+        a += 1
+    }
+    let one = trim_end(s.view_of())
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n {
+        out.push_bytes(one)
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+/// Joined text of a token's children, without the marks of quotes between lines.
+fn Doc.label_text(d: Doc, i: u32) -> str {
+    let s = std.bytes.Bytes.new()
+    if i == NONE { return "" }
+    for c in d.kids(i) { if d.kind(c) != .BlockQuotePrefix { s.push_bytes(d.text(c)) } }
+    s.into_str_lossy()
+}
+
+fn Doc.find_links(d: Doc) -> Links {
+    let l = Links { refs: Labels {}, shorts: Labels {}, defs: [], index: Map.new(), lines: flags(d.starts.len() + 1) }
+    for n in 1..d.toks.len() {
+        let t = d.toks[n]
+        if t.html { continue }
+        let i = n.to_u32()
+        let here = Use { line: t.line - 1, column: 0, len: 0 }
+        match t.kind {
+            .Definition | .GfmFootnoteDefinition => { mark(mut l.lines, t.line - 1, t.end_line - 1) }
+            .DefinitionLabelString | .GfmFootnoteDefinitionLabelString => {
+                let note = t.kind == .GfmFootnoteDefinitionLabelString
+                let key = label_key(d.text(i))
+                if note {
+                    let raw = copy(d.text(i))
+                    let full = "^$raw"
+                    key = label_key(full)
+                }
+                let twice = l.index.contains(key)
+                let target = ""
+                if !note && !twice {
+                    let p = d.above(i, [.Definition])
+                    let q = d.kid(d.kid(d.kid(p, .DefinitionDestination), .DefinitionDestinationRaw), .DefinitionDestinationString)
+                    if q != NONE { target = copy(d.text(q)) }
+                }
+                if !twice { l.index.insert(key.clone(), l.defs.len()) }
+                l.defs.push(Def { name: key, line: t.line - 1, target, twice })
+            }
+            .GfmFootnoteCall | .Image | .Link => {
+                let kids = d.kids(i)
+                let short = kids.len() == 1
+                let full = kids.len() == 2 && d.kid(i, .Resource) == NONE
+                let label = d.label_text(d.kid(d.kid(i, .Label), .LabelText))
+                let reference = d.label_text(d.kid(d.kid(i, .Reference), .ReferenceString))
+                if !short && !full {
+                    let m = d.kid(i, .GfmFootnoteCallMarker)
+                    let s = d.kid(i, .GfmFootnoteCallString)
+                    if m != NONE && s != NONE {
+                        let a = copy(d.text(m))
+                        let b = copy(d.text(s))
+                        label = "$a$b"
+                        short = true
+                    }
+                }
+                if short || full {
+                    here.column = (d.col(i) - 1).to_u32()
+                    here.len = units(d.text(i)).to_u32()
+                    let key = if reference.len() > 0 { label_key(reference) } else { label_key(label) }
+                    if short { l.shorts.add(key, here) } else { l.refs.add(key, here) }
+                }
+            }
+            .UndefinedReferenceCollapsed | .UndefinedReferenceFull | .UndefinedReferenceShortcut => {
+                let s = std.bytes.Bytes.new()
+                for c in d.kids(d.kid(i, .UndefinedReference)) { s.push_bytes(d.text(c)) }
+                let key = label_key(s.view_of())
+                here.column = (d.col(i) - 1).to_u32()
+                here.len = units(d.text(i)).to_u32()
+                if t.kind == .UndefinedReferenceShortcut { l.shorts.add(key, here) } else { l.refs.add(key, here) }
+            }
+            _ => ()
+        }
+    }
+    l
+}
+
+/// The target of a definition, or nothing if there is none.
+fn Links.target(l: Links, key: str) -> Option<str> {
+    if l.index.get_cloned(key) is .Some(i) { .Some(l.defs[i].target.clone()) } else { .None }
+}
+
+/// A change that solves a problem. Columns count from 1; what is 0 or missing isn't stated.
+pub struct Fix {
+    pub line: u64 = 0
+    pub column: i64 = 0
+    /// Characters to delete; -1 deletes the line.
+    pub delete: Option<i64> = Option.None
+    pub insert: Option<str> = Option.None
+}
+
+pub struct Problem {
+    pub rule: u64
+    pub line: u64
+    pub detail: str
+    pub context: str
+    /// The column, or 0, and the length.
+    pub column: i64
+    pub len: i64
+    pub fix: Option<Fix>
+    pub warning: bool
+}
+
+/// A rule passed something impossible, which stops markdownlint too.
+pub struct Invalid { pub text: str }
+
+pub struct Report {
+    pub found: Vec<Problem> = []
+    pub rule: u64 = 0
+    pub warning: bool = false
+    /// Which rules run, by line of the file from 1.
+    pub on: Vec<u64> = []
+    pub name: str = ""
+    /// The last line that was measured, and its length.
+    seen: u64 = 0
+    len: i64 = 0
+}
+
+fn Report.size(mut r: Report, d: Doc, line: u64) -> i64 {
+    if r.seen != line {
+        r.seen = line
+        r.len = units(d.line(line)).to_i64()
+    }
+    r.len
+}
+
+fn Report.wrong(r: Report, what: str) fails { Invalid } {
+    fail Invalid { text: "Value of '$what' passed to onError by '${RULES[r.rule].id}' is incorrect for '${r.name}'." }
+}
+
+fn Report.add(mut r: Report, d: Doc, line: u64, detail: str, context: str, column: i64, len: i64, move fix: Option<Fix>) fails { Invalid } {
+    if line < 1 || line > d.count() { r.wrong("lineNumber")? }
+    let front = d.front.len()
+    if r.on[line + front] >> r.rule & 1 == 0 { return }
+    if column != 0 || len != 0 {
+        if column < 1 || len < 1 || column + len - 1 > r.size(d, line) { r.wrong("range")? }
+    }
+    let clean: Option<Fix> = .None
+    if move fix is .Some(f) {
+        let at = if f.line > 0 { f.line } else { line }
+        if at > d.count() { r.wrong("fixInfo.lineNumber")? }
+        let n = r.size(d, at)
+        if f.column < 0 || f.column > n + 1 { r.wrong("fixInfo.editColumn")? }
+        if f.delete is .Some(k) {
+            let c = if f.column > 0 { f.column } else { 1 }
+            if k < 0 - 1 || c + k - 1 > n { r.wrong("fixInfo.deleteCount")? }
+        }
+        clean = .Some(Fix { line: if f.line > 0 { f.line + front } else { 0 }, column: f.column, delete: f.delete, insert: f.insert })
+    }
+    r.found.push(Problem { rule: r.rule, line: line + front, detail: flat_line(detail), context: flat_line(context), column, len, fix: move clean, warning: r.warning })
+}
+
+fn flat_line(s: str) -> str {
+    let x = raw(s)
+    if find(x, b"\n", 0).is_none() { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for b in x { out.push_byte(if b == '\n' { ' ' } else { b }) }
+    out.into_str_lossy()
+}

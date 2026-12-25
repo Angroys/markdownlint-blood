@@ -1,0 +1,1388 @@
+// SPDX-License-Identifier: MIT
+// The rules follow micromark and its GFM and math extensions, Copyright (c) Titus Wormer.
+
+/// Reads the text inside blocks: links, emphasis, code, HTML and the rest.
+namespace mdlint
+
+/// Text of several lines, without the container tokens between them.
+struct Flat {
+    base: u32 = 0
+    len: u32 = 0
+    /// The text stands in one piece in the source.
+    direct: bool = true
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each piece starts in `buf`.
+    at: Vec<u32> = []
+    segs: Vec<Seg> = []
+}
+
+fn Flat.new(s: [u8], segs: [Seg]) -> Flat {
+    let f = Flat {}
+    f.load(s, segs)
+    f
+}
+
+fn Flat.load(mut f: Flat, s: [u8], segs: [Seg]) {
+    f.base = segs[0].start
+    f.direct = true
+    for i in 1..segs.len {
+        if segs[i].start != segs[i - 1].end || segs[i].lead0 != segs[i].lead1 || segs[i].rest { f.direct = false }
+    }
+    if f.direct {
+        f.len = segs[segs.len - 1].end - f.base
+        return
+    }
+    f.buf.clear()
+    f.at.clear()
+    f.segs.clear()
+    for g in segs {
+        f.at.push(f.buf.len().to_u32())
+        f.segs.push(g)
+        f.buf.push_bytes(s[g.start.to_u64()..g.end.to_u64()])
+    }
+    f.len = f.buf.len().to_u32()
+}
+
+fn Flat.text(f: Flat, s: [u8]) -> [u8] {
+    if f.direct { s[f.base.to_u64()..(f.base + f.len).to_u64()] } else { f.buf.view_of() }
+}
+
+/// The piece that holds a place. Between two pieces an end belongs to the first.
+fn Flat.piece(f: Flat, at: u32, end: bool) -> u64 {
+    let a: u64 = 0
+    let b = f.at.len()
+    while a + 1 < b {
+        let m = (a + b) / 2
+        if f.at[m] < at || (!end && f.at[m] == at) { a = m } else { b = m }
+    }
+    a
+}
+
+/// The place in the source.
+fn Flat.src(f: Flat, at: u64, end: bool) -> u32 {
+    let x = at.to_u32()
+    if f.direct { return f.base + x }
+    let i = f.piece(x, end)
+    f.segs[i].start + (x - f.at[i])
+}
+
+const OPENS: u8 = 1
+const CLOSES: u8 = 2
+const BALANCED: u8 = 4
+const INACTIVE: u8 = 8
+
+/// A token of the text, in places of the flat text.
+@derive(Copy)
+struct T {
+    kind: Kind
+    flags: u8 = 0
+    a: u32
+    b: u32
+}
+
+/// Tokens as a list of starts and ends: twice the token's number, plus one for its end.
+struct Inline {
+    toks: Vec<T> = []
+    ev: Vec<u32> = []
+    /// Open brackets.
+    starts: Vec<u32> = []
+    unbalanced: u64 = 0
+    attention: bool = false
+    /// Which leftovers become plain text first.
+    labels_first: bool = false
+    labels: bool = false
+    label_end: u64 = 0
+    inner: bool = false
+}
+
+/// A reference without a definition.
+struct Missing {
+    kind: Kind
+    start: u32
+    end: u32
+    /// The brackets that hold the text.
+    from: u32
+    to: u32
+    /// Copies of the tokens inside.
+    ev: Vec<MissingPart>
+}
+
+@derive(Copy)
+struct MissingPart {
+    kind: Kind
+    exit: bool
+    start: u32
+    end: u32
+}
+
+/// Whether the character at `p` is a space (1), punctuation (2) or neither, and its length.
+fn class_at(s: [u8], p: u64) -> (u8, u64) {
+    if p >= s.len { return (1, 1) }
+    let c = s[p]
+    if c < 128 { return (class_ascii(c), 1) }
+    let n: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if n == 4 || p + n > s.len { return (0, n) }
+    let v = if n == 2 { (c.to_u32() & 31) << 6 | (s[p + 1].to_u32() & 63) }
+        else { (c.to_u32() & 15) << 12 | (s[p + 1].to_u32() & 63) << 6 | (s[p + 2].to_u32() & 63) }
+    (class_wide(v), n)
+}
+
+@inline
+fn is_mark(c: u8) -> bool { (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+
+fn class_ascii(c: u8) -> u8 {
+    if c == ' ' || (c >= 9 && c <= 13) { 1 } else if is_mark(c) { 2 } else { 0 }
+}
+
+fn is_wide_space(v: u32) -> bool {
+    v == 0xa0 || v == 0x1680 || (v >= 0x2000 && v <= 0x200a) || v == 0x2028 || v == 0x2029 || v == 0x202f || v == 0x205f || v == 0x3000 || v == 0xfeff
+}
+
+fn class_wide(v: u32) -> u8 {
+    if is_wide_space(v) { return 1 }
+    let a: u64 = 0
+    let b: u64 = PUNCTUATION.len / 2
+    while a < b {
+        let m = (a + b) / 2
+        if PUNCTUATION[m * 2 + 1].to_u32() < v { a = m + 1 } else { b = m }
+    }
+    if a < PUNCTUATION.len / 2 && PUNCTUATION[a * 2].to_u32() <= v { 2 } else { 0 }
+}
+
+fn class_before(s: [u8], p: u64) -> u8 {
+    if p == 0 { return 1 }
+    let q = p - 1
+    while q > 0 && s[q] & 0xc0 == 0x80 { q -= 1 }
+    class_at(s, q).0
+}
+
+/// The form in which labels are compared.
+pub fn identifier(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gap = false
+    let ascii = true
+    for c in raw {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            gap = true
+            continue
+        }
+        if gap && out.len() > 0 { out.push_byte(' ') }
+        gap = false
+        if c >= 128 { ascii = false }
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    let text = out.into_str_lossy()
+    if ascii { return text }
+    let low = std.text.lower(text)
+    std.text.upper(low)
+}
+
+fn Inline.clear(mut x: Inline) {
+    x.toks.clear()
+    x.ev.clear()
+    x.starts.clear()
+    x.unbalanced = 0
+    x.attention = false
+    x.labels = false
+}
+
+fn Inline.enter(mut x: Inline, kind: Kind, a: u64) -> u32 {
+    let id = x.toks.len().to_u32()
+    x.toks.push(T { kind, a: a.to_u32(), b: a.to_u32() })
+    x.ev.push(id * 2)
+    id
+}
+
+fn Inline.exit(mut x: Inline, id: u32, b: u64) {
+    x.toks[id.to_u64()].b = b.to_u32()
+    x.ev.push(id * 2 + 1)
+}
+
+fn Inline.add(mut x: Inline, kind: Kind, a: u64, b: u64) -> u32 {
+    let id = x.enter(kind, a)
+    x.exit(id, b)
+    id
+}
+
+/// Goes back to an earlier number of events and tokens.
+fn Inline.undo(mut x: Inline, ev: u64, toks: u64) {
+    x.ev.truncate(ev)
+    x.toks.truncate(toks)
+}
+
+/// Spaces and line endings. Returns their end.
+fn Inline.gap(mut x: Inline, t: [u8], from: u64) -> u64 {
+    let p = from
+    let seen = false
+    while p < t.len {
+        if t[p] == '\n' {
+            x.add(.LineEnding, p, p + 1)
+            p += 1
+            seen = true
+        } else if is_sp(t[p]) {
+            let a = p
+            while p < t.len && is_sp(t[p]) { p += 1 }
+            x.add(if seen { .LinePrefix } else { .LineSuffix }, a, p)
+        } else { break }
+    }
+    p
+}
+
+fn Inline.line_ending(mut x: Inline, t: [u8], from: u64) -> u64 {
+    x.add(.LineEnding, from, from + 1)
+    let p = from + 1
+    while p < t.len && is_sp(t[p]) { p += 1 }
+    if p > from + 1 { x.add(.LinePrefix, from + 1, p) }
+    p
+}
+
+/// `[label]`, or 0.
+fn Inline.label(mut x: Inline, t: [u8], from: u64, kind: Kind, mark: Kind, text: Kind) -> u64 {
+    let size: u64 = 0
+    let seen = false
+    let whole = x.enter(kind, from)
+    x.add(mark, from, from + 1)
+    let inner = x.enter(text, from + 1)
+    let p = from + 1
+    loop {
+        if size > 999 || p >= t.len || t[p] == '[' || (t[p] == ']' && !seen) { return 0 }
+        if t[p] == ']' {
+            x.exit(inner, p)
+            x.add(mark, p, p + 1)
+            x.exit(whole, p + 1)
+            x.label_end = p
+            return p + 1
+        }
+        if t[p] == '\n' {
+            x.add(.LineEnding, p, p + 1)
+            p += 1
+            continue
+        }
+        let a = p
+        while p < t.len && t[p] != '[' && t[p] != ']' && t[p] != '\n' {
+            size += 1
+            if size > 1000 { return 0 }
+            if !is_sp(t[p]) { seen = true }
+            p += width(t[p])
+            if t[p - 1] == '\\' && p < t.len && (t[p] == '[' || t[p] == '\\' || t[p] == ']') {
+                p += 1
+                size += 1
+            }
+        }
+        x.add(.ChunkString, a, p)
+        ()
+    }
+}
+
+/// The length of a character by its first byte.
+@inline
+fn width(c: u8) -> u64 { if c < 0xc0 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 } }
+
+@derive(Copy)
+struct TargetKinds {
+    whole: Kind
+    literal: Kind
+    marker: Kind
+    raw: Kind
+    text: Kind
+    most: u64
+}
+
+const OF_RESOURCE: TargetKinds = TargetKinds {
+    whole: Kind.ResourceDestination, literal: Kind.ResourceDestinationLiteral, marker: Kind.ResourceDestinationLiteralMarker,
+    raw: Kind.ResourceDestinationRaw, text: Kind.ResourceDestinationString, most: 32
+}
+const OF_DEFINITION: TargetKinds = TargetKinds {
+    whole: Kind.DefinitionDestination, literal: Kind.DefinitionDestinationLiteral, marker: Kind.DefinitionDestinationLiteralMarker,
+    raw: Kind.DefinitionDestinationRaw, text: Kind.DefinitionDestinationString, most: ANY
+}
+
+/// Where a link goes, or 0.
+fn Inline.target(mut x: Inline, t: [u8], from: u64, k: TargetKinds) -> u64 {
+    if from >= t.len || t[from] <= 32 || t[from] == ')' || t[from] == 127 { return 0 }
+    let whole = x.enter(k.whole, from)
+    let p = from
+    if t[p] == '<' {
+        let lit = x.enter(k.literal, p)
+        x.add(k.marker, p, p + 1)
+        p += 1
+        let a = p
+        while p < t.len && t[p] != '>' {
+            if t[p] == '<' || t[p] == '\n' { return 0 }
+            p += 1
+            if t[p - 1] == '\\' && p < t.len && (t[p] == '<' || t[p] == '>' || t[p] == '\\') { p += 1 }
+        }
+        if p >= t.len { return 0 }
+        if p > a {
+            let text = x.enter(k.text, a)
+            x.add(.ChunkString, a, p)
+            x.exit(text, p)
+        }
+        x.add(k.marker, p, p + 1)
+        x.exit(lit, p + 1)
+        x.exit(whole, p + 1)
+        return p + 1
+    }
+    let raw = x.enter(k.raw, from)
+    let text = x.enter(k.text, from)
+    let deep: u64 = 0
+    loop {
+        if deep == 0 && (p >= t.len || t[p] == ')' || t[p] == ' ' || t[p] == '\t' || t[p] == '\n') { break }
+        if p >= t.len { return 0 }
+        let c = t[p]
+        if c == '(' {
+            if deep >= k.most { return 0 }
+            deep += 1
+        } else if c == ')' { deep -= 1 }
+        else if c <= 32 || c == 127 { return 0 }
+        p += 1
+        if c == '\\' && p < t.len && (t[p] == '(' || t[p] == ')' || t[p] == '\\') { p += 1 }
+    }
+    x.add(.ChunkString, from, p)
+    x.exit(text, p)
+    x.exit(raw, p)
+    x.exit(whole, p)
+    p
+}
+
+/// A quoted title, or 0.
+fn Inline.title(mut x: Inline, t: [u8], from: u64, kind: Kind, mark: Kind, text: Kind) -> u64 {
+    if from >= t.len || (t[from] != '"' && t[from] != '\'' && t[from] != '(') { return 0 }
+    let close: u8 = if t[from] == '(' { ')' } else { t[from] }
+    let whole = x.enter(kind, from)
+    x.add(mark, from, from + 1)
+    let p = from + 1
+    if p < t.len && t[p] != close {
+        let inner = x.enter(text, p)
+        loop {
+            if p >= t.len { return 0 }
+            if t[p] == close { break }
+            if t[p] == '\n' {
+                p = x.line_ending(t, p)
+                continue
+            }
+            let a = p
+            while p < t.len && t[p] != close && t[p] != '\n' {
+                p += 1
+                if t[p - 1] == '\\' && p < t.len && (t[p] == close || t[p] == '\\') { p += 1 }
+            }
+            x.add(.ChunkString, a, p)
+            ()
+        }
+        x.exit(inner, p)
+    }
+    if p >= t.len { return 0 }
+    x.add(mark, p, p + 1)
+    x.exit(whole, p + 1)
+    p + 1
+}
+
+/// `[label]: target "title"` up to the end of its line, or 0.
+fn Inline.definition(mut x: Inline, t: [u8], from: u64) -> u64 {
+    let whole = x.enter(.Definition, from)
+    let p = x.label(t, from, .DefinitionLabel, .DefinitionLabelMarker, .DefinitionLabelString)
+    if p == 0 || p >= t.len || t[p] != ':' { return 0 }
+    x.add(.DefinitionMarker, p, p + 1)
+    p = x.gap(t, p + 1)
+    p = x.target(t, p, OF_DEFINITION)
+    if p == 0 { return 0 }
+    let ev = x.ev.len()
+    let toks = x.toks.len()
+    let after = p
+    let q = x.gap(t, p)
+    let ok = false
+    if q > p {
+        let e = x.title(t, q, .DefinitionTitle, .DefinitionTitleMarker, .DefinitionTitleString)
+        if e > 0 {
+            let z = e
+            while z < t.len && is_sp(t[z]) { z += 1 }
+            if z >= t.len || t[z] == '\n' {
+                if z > e { x.add(.Whitespace, e, z) }
+                p = z
+                ok = true
+            }
+        }
+    }
+    if !ok {
+        x.undo(ev, toks)
+        p = after
+        while p < t.len && is_sp(t[p]) { p += 1 }
+        if p > after { x.add(.Whitespace, after, p) }
+        if p < t.len && t[p] != '\n' { return 0 }
+    }
+    x.exit(whole, p)
+    p
+}
+
+/// `(target "title")` behind a link's text, or 0.
+fn Inline.resource(mut x: Inline, t: [u8], from: u64) -> u64 {
+    let whole = x.enter(.Resource, from)
+    x.add(.ResourceMarker, from, from + 1)
+    let p = x.gap(t, from + 1)
+    if p < t.len && t[p] != ')' {
+        p = x.target(t, p, OF_RESOURCE)
+        if p == 0 { return 0 }
+        let q = x.gap(t, p)
+        if q > p && q < t.len && (t[q] == '"' || t[q] == '\'' || t[q] == '(') {
+            q = x.title(t, q, .ResourceTitle, .ResourceTitleMarker, .ResourceTitleString)
+            if q == 0 { return 0 }
+            q = x.gap(t, q)
+        }
+        p = q
+    }
+    if p >= t.len || t[p] != ')' { return 0 }
+    x.add(.ResourceMarker, p, p + 1)
+    x.exit(whole, p + 1)
+    p + 1
+}
+
+/// The end of a character reference such as `&amp;`, or 0.
+fn reference_end(t: [u8], from: u64) -> u64 {
+    let p = from + 1
+    if p >= t.len { return 0 }
+    let kind: u8 = 0
+    let most: u64 = 31
+    if t[p] == '#' {
+        p += 1
+        kind = 1
+        most = 7
+        if p < t.len && (t[p] == 'x' || t[p] == 'X') {
+            p += 1
+            kind = 2
+            most = 6
+        }
+    }
+    let a = p
+    while p < t.len && p - a <= most {
+        let c = t[p]
+        if c == ';' && p > a {
+            if kind == 0 {
+                let out: [u8; 16] = [0; 16]
+                if html.named_entity_into(t[a..p], mut out[..]) == 0 { return 0 }
+            }
+            return p + 1
+        }
+        let ok = match kind { 0 => is_alnum(c), 1 => c >= '0' && c <= '9', _ => std.text.is_ascii_hexdigit(c) }
+        if !ok { return 0 }
+        p += 1
+    }
+    0
+}
+
+fn is_atext(c: u8) -> bool { is_alnum(c) || c == '+' || c == '-' || c == '.' || c == '_' }
+
+/// The end of a bare email address, or 0.
+fn email_end(t: [u8], from: u64) -> u64 {
+    let p = from
+    while p < t.len && is_atext(t[p]) { p += 1 }
+    if p >= t.len || t[p] != '@' { return 0 }
+    p += 1
+    let dot = false
+    let data = false
+    while p < t.len {
+        let c = t[p]
+        if c == '.' {
+            if p + 1 >= t.len || !is_alnum(t[p + 1]) { break }
+            dot = true
+        } else if c == '-' || c == '_' || is_alnum(c) { data = true }
+        else { break }
+        p += 1
+    }
+    if data && dot && is_alpha(t[p - 1]) { p } else { 0 }
+}
+
+/// Whether only punctuation follows that doesn't belong to an address.
+fn trails(t: [u8], from: u64) -> bool {
+    let p = from
+    loop {
+        if p >= t.len { return true }
+        let c = t[p]
+        if in_set(c, "!\"')*,.:;?_~") {
+            p += 1
+            continue
+        }
+        if c == '&' {
+            p += 1
+            if p >= t.len || !is_alpha(t[p]) { return false }
+            while p < t.len && is_alpha(t[p]) { p += 1 }
+            if p >= t.len || t[p] != ';' { return false }
+            p += 1
+            continue
+        }
+        if c == ']' {
+            p += 1
+            if p >= t.len || t[p] == '(' || t[p] == '[' || class_at(t, p).0 == 1 { return true }
+            continue
+        }
+        return c == '<' || class_at(t, p).0 == 1
+    }
+}
+
+/// The end of an address from its domain on, or 0.
+fn address_end(t: [u8], from: u64) -> u64 {
+    let p = from
+    let last = false
+    let before = false
+    let seen = false
+    while p < t.len {
+        let c = t[p]
+        if c == '.' || c == '_' {
+            if trails(t, p) { break }
+            if c == '_' { last = true }
+            else {
+                before = last
+                last = false
+            }
+            p += 1
+            continue
+        }
+        let k = class_at(t, p)
+        if k.0 == 1 || (k.0 == 2 && c != '-') { break }
+        seen = true
+        p += k.1
+    }
+    if before || last || !seen { return 0 }
+    let open: u64 = 0
+    let close: u64 = 0
+    while p < t.len {
+        let c = t[p]
+        if c == '(' { open += 1 }
+        else if c == ')' && close < open { close += 1 }
+        else if in_set(c, "!\"&'),*.:;<?]_~") {
+            if trails(t, p) { break }
+            if c == ')' { close += 1 }
+        } else {
+            let k = class_at(t, p)
+            if k.0 == 1 { break }
+            p += k.1
+            continue
+        }
+        p += 1
+    }
+    p
+}
+
+fn protocol_end(t: [u8], from: u64) -> u64 {
+    let p = from
+    while p < t.len && p - from < 5 && is_alpha(t[p]) { p += 1 }
+    if p + 3 > t.len || t[p] != ':' || t[p + 1] != '/' || t[p + 2] != '/' { return 0 }
+    if p - from < 4 { return 0 }
+    let name: [u8; 5] = b"https"
+    for i in 0..p - from { if std.text.ascii_lower(t[from + i]) != name[i] { return 0 } }
+    p += 3
+    if p >= t.len || t[p] < 32 || t[p] == 127 || class_at(t, p).0 != 0 { return 0 }
+    address_end(t, p)
+}
+
+fn www_end(t: [u8], from: u64) -> u64 {
+    if from + 4 >= t.len || t[from + 3] != '.' { return 0 }
+    for i in 0..3 { if std.text.ascii_lower(t[from + i]) != 'w' { return 0 } }
+    address_end(t, from)
+}
+
+/// `<https://example.com>` or `<me@example.com>`, or 0.
+fn Inline.autolink(mut x: Inline, t: [u8], from: u64) -> u64 {
+    let p = from + 1
+    if p >= t.len { return 0 }
+    let kind: Kind = .AutolinkProtocol
+    let url = false
+    if is_alpha(t[p]) {
+        let q = p + 1
+        while q < t.len && q - p <= 32 && (is_alnum(t[q]) || t[q] == '+' || t[q] == '-' || t[q] == '.') { q += 1 }
+        if q > p + 1 && q < t.len && t[q] == ':' {
+            url = true
+            p = q + 1
+            while p < t.len && t[p] != '>' {
+                if t[p] <= 32 || t[p] == '<' || t[p] == 127 { return 0 }
+                p += 1
+            }
+        }
+    }
+    if !url {
+        kind = .AutolinkEmail
+        let a = p
+        while p < t.len && (is_alnum(t[p]) || in_set(t[p], "#$%&'*+-./=?^_`{|}~")) { p += 1 }
+        if p == a || p >= t.len || t[p] != '@' { return 0 }
+        p += 1
+        loop {
+            // A label: up to 63 letters, digits and dashes, no dash at its ends.
+            let l = p
+            while p < t.len && (is_alnum(t[p]) || t[p] == '-') { p += 1 }
+            if p == l || p - l > 63 || t[l] == '-' || t[p - 1] == '-' || p >= t.len { return 0 }
+            if t[p] == '>' { break }
+            if t[p] != '.' { return 0 }
+            p += 1
+        }
+    }
+    if p >= t.len { return 0 }
+    let whole = x.enter(.Autolink, from)
+    x.add(.AutolinkMarker, from, from + 1)
+    x.add(kind, from + 1, p)
+    x.add(.AutolinkMarker, p, p + 1)
+    x.exit(whole, p + 1)
+    p + 1
+}
+
+@inline
+fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' }
+
+/// The end of an HTML tag, comment or the like in text, or 0.
+fn tag_end(t: [u8], from: u64) -> u64 {
+    let n = t.len
+    let p = from + 1
+    if p >= n { return 0 }
+    if t[p] == '!' {
+        p += 1
+        if p >= n { return 0 }
+        if t[p] == '-' {
+            if p + 1 >= n || t[p + 1] != '-' { return 0 }
+            p += 2
+            if p < n && t[p] == '>' { return p + 1 }
+            if p + 1 < n && t[p] == '-' && t[p + 1] == '>' { return p + 2 }
+            while p + 2 < n {
+                if t[p] == '-' && t[p + 1] == '-' && t[p + 2] == '>' { return p + 3 }
+                p += 1
+            }
+            return 0
+        }
+        if t[p] == '[' {
+            if p + 7 > n || !t[p + 1..p + 7].eq(b"CDATA[") { return 0 }
+            p += 7
+            while p + 2 < n {
+                if t[p] == ']' && t[p + 1] == ']' && t[p + 2] == '>' { return p + 3 }
+                p += 1
+            }
+            return 0
+        }
+        if !is_alpha(t[p]) { return 0 }
+        while p < n && t[p] != '>' { p += 1 }
+        return if p < n { p + 1 } else { 0 }
+    }
+    if t[p] == '?' {
+        p += 1
+        while p + 1 < n {
+            if t[p] == '?' && t[p + 1] == '>' { return p + 2 }
+            p += 1
+        }
+        return 0
+    }
+    if t[p] == '/' {
+        p += 1
+        if p >= n || !is_alpha(t[p]) { return 0 }
+        while p < n && (t[p] == '-' || is_alnum(t[p])) { p += 1 }
+        while p < n && is_ws(t[p]) { p += 1 }
+        return if p < n && t[p] == '>' { p + 1 } else { 0 }
+    }
+    if !is_alpha(t[p]) { return 0 }
+    while p < n && (t[p] == '-' || is_alnum(t[p])) { p += 1 }
+    if p >= n || (t[p] != '/' && t[p] != '>' && !is_ws(t[p])) { return 0 }
+    loop {
+        while p < n && is_ws(t[p]) { p += 1 }
+        if p >= n { return 0 }
+        if t[p] == '/' { return if p + 1 < n && t[p + 1] == '>' { p + 2 } else { 0 } }
+        if t[p] == '>' { return p + 1 }
+        if t[p] != ':' && t[p] != '_' && !is_alpha(t[p]) { return 0 }
+        while p < n && (t[p] == '-' || t[p] == '.' || t[p] == ':' || t[p] == '_' || is_alnum(t[p])) { p += 1 }
+        let q = p
+        while q < n && is_ws(t[q]) { q += 1 }
+        if q >= n || t[q] != '=' { continue }
+        p = q + 1
+        while p < n && is_ws(t[p]) { p += 1 }
+        if p >= n || t[p] == '<' || t[p] == '=' || t[p] == '>' || t[p] == '`' { return 0 }
+        if t[p] == '"' || t[p] == '\'' {
+            let m = t[p]
+            p += 1
+            while p < n && t[p] != m { p += 1 }
+            p += 1
+            if p >= n || (t[p] != '/' && t[p] != '>' && !is_ws(t[p])) { return 0 }
+            continue
+        }
+        p += 1
+        while p < n && t[p] != '/' && t[p] != '>' && !is_ws(t[p]) {
+            if in_set(t[p], "\"'<=`") { return 0 }
+            p += 1
+        }
+    }
+}
+
+fn Inline.tag(mut x: Inline, t: [u8], from: u64) -> u64 {
+    let end = tag_end(t, from)
+    if end == 0 { return 0 }
+    let whole = x.enter(.HtmlText, from)
+    let a = from
+    for p in from..end {
+        if t[p] == '\n' {
+            x.add(.HtmlTextData, a, p)
+            x.add(.LineEnding, p, p + 1)
+            a = p + 1
+            while a < end && is_sp(t[a]) && (x.inner || a - p < 4) { a += 1 }
+            if a > p + 1 { x.add(.LinePrefix, p + 1, a) }
+        }
+    }
+    x.add(.HtmlTextData, a, end)
+    x.exit(whole, end)
+    end
+}
+
+/// Code or math between equal runs of a marker, or 0.
+fn Inline.code(mut x: Inline, t: [u8], from: u64, whole: Kind, mark: Kind, data: Kind, pad: Kind) -> u64 {
+    let m = t[from]
+    let size = run(t, from, t.len)
+    let a = from + size
+    let z = a
+    loop {
+        while z < t.len && t[z] != m { z += 1 }
+        if z >= t.len { return 0 }
+        let n = run(t, z, t.len)
+        if n == size { break }
+        z += n
+    }
+    let id = x.enter(whole, from)
+    x.add(mark, from, a)
+    let b = z
+    let padded = (t[a] == ' ' || t[a] == '\n') && (t[z - 1] == ' ' || t[z - 1] == '\n')
+    if padded {
+        padded = false
+        for p in a..z {
+            if t[p] != ' ' && t[p] != '\n' {
+                padded = true
+                break
+            }
+        }
+    }
+    if padded {
+        x.add(pad, a, a + 1)
+        a += 1
+        b -= 1
+    }
+    let p = a
+    while p < b {
+        if t[p] == '\n' {
+            x.add(.LineEnding, p, p + 1)
+            p += 1
+            continue
+        }
+        let d = p
+        while p < b && t[p] != '\n' { p += 1 }
+        x.add(data, d, p)
+    }
+    if padded { x.add(pad, b, z) }
+    x.add(mark, z, z + size)
+    x.exit(id, z + size)
+    z + size
+}
+
+/// A footnote call `[^label]`, or 0.
+fn Inline.note(mut x: Inline, t: [u8], from: u64, notes: Set<str>) -> u64 {
+    if notes.len() == 0 || from + 1 >= t.len || t[from + 1] != '^' { return 0 }
+    let p = from + 2
+    let size: u64 = 0
+    while p < t.len && t[p] != ']' {
+        if size > 999 || t[p] == '[' || is_ws(t[p]) { return 0 }
+        size += 1
+        p += width(t[p])
+        if t[p - 1] == '\\' && p < t.len && (t[p] == '[' || t[p] == '\\' || t[p] == ']') {
+            p += 1
+            size += 1
+        }
+    }
+    if p >= t.len || size == 0 || size > 999 || !notes.contains(identifier(t[from + 2..p])) { return 0 }
+    let whole = x.enter(.GfmFootnoteCall, from)
+    x.add(.GfmFootnoteCallLabelMarker, from, from + 1)
+    x.add(.GfmFootnoteCallMarker, from + 1, from + 2)
+    let text = x.enter(.GfmFootnoteCallString, from + 2)
+    x.add(.ChunkString, from + 2, p)
+    x.exit(text, p)
+    x.add(.GfmFootnoteCallLabelMarker, p, p + 1)
+    x.exit(whole, p + 1)
+    p + 1
+}
+
+/// `![^label]` with a known footnote is an exclamation mark and a call.
+fn Inline.late_note(mut x: Inline, t: [u8], p: u64, notes: Set<str>) -> u64 {
+    if notes.len() == 0 { return 0 }
+    let i = x.ev.len()
+    let found = false
+    while i > 0 {
+        i -= 1
+        let e = x.ev[i]
+        let k = x.toks[(e / 2).to_u64()].kind
+        if k == .LabelImage {
+            if e % 2 == 0 {
+                found = true
+                break
+            }
+        } else if k == .GfmFootnoteCall || k == .LabelLink || k == .Label || k == .Image || k == .Link { return 0 }
+    }
+    if !found { return 0 }
+    let start = x.toks[(x.ev[i] / 2).to_u64()]
+    if start.flags & BALANCED == 0 { return 0 }
+    let from = start.b.to_u64()
+    let id = identifier(t[from..p])
+    if !id.starts_with("^") { return 0 }
+    let name: view str = id[1..]
+    if !notes.contains_str(name) { return 0 }
+    x.ev.truncate(i)
+    x.add(.Data, start.a.to_u64(), start.a.to_u64() + 1)
+    let whole = x.enter(.GfmFootnoteCall, from - 1)
+    x.add(.GfmFootnoteCallLabelMarker, from - 1, from)
+    x.add(.GfmFootnoteCallMarker, from, from + 1)
+    let text = x.enter(.GfmFootnoteCallString, from + 1)
+    x.add(.ChunkString, from + 1, p)
+    x.exit(text, p)
+    x.add(.GfmFootnoteCallLabelMarker, p, p + 1)
+    x.exit(whole, p + 1)
+    p + 1
+}
+
+fn Inline.balance(mut x: Inline, id: u32) {
+    x.toks[id.to_u64()].flags |= BALANCED
+    x.unbalanced -= 1
+}
+
+/// What the text around a bracket needs to know of the document.
+struct Refs {
+    defined: Set<str>
+    notes: Set<str>
+    missing: Vec<Missing>
+}
+
+/// The end of a link or image at its `]`, or 0.
+fn Inline.bracket(mut x: Inline, t: [u8], p: u64, flat: Flat, s: [u8], mut refs: Refs) -> u64 {
+    while x.starts.len() > 0 && x.toks[x.starts[x.starts.len() - 1].to_u64()].flags & BALANCED != 0 { x.starts.truncate(x.starts.len() - 1) }
+    let n = x.starts.len()
+    if n == 0 {
+        x.unknown(flat, s, mut refs)
+        return 0
+    }
+    let top = x.starts[n - 1]
+    let start = x.toks[top.to_u64()]
+    if start.flags & INACTIVE != 0 {
+        x.balance(top)
+        x.unknown(flat, s, mut refs)
+        return 0
+    }
+    let defined = refs.defined.len() > 0 && refs.defined.contains(identifier(t[start.b.to_u64()..p]))
+    let ev = x.ev.len()
+    let toks = x.toks.len()
+    let whole = x.enter(.LabelEnd, p)
+    x.add(.LabelMarker, p, p + 1)
+    x.exit(whole, p + 1)
+    let ev1 = x.ev.len()
+    let toks1 = x.toks.len()
+    let q = p + 1
+    let end = if defined { q } else { 0 }
+    if q < t.len && t[q] == '(' {
+        let e = x.resource(t, q)
+        if e > 0 { end = e } else { x.undo(ev1, toks1) }
+    } else if q < t.len && t[q] == '[' {
+        let e: u64 = 0
+        if refs.defined.len() > 0 {
+            e = x.label(t, q, .Reference, .ReferenceMarker, .ReferenceString)
+            if e > 0 && !refs.defined.contains(identifier(t[q + 1..e - 1])) { e = 0 }
+        }
+        if e == 0 {
+            x.undo(ev1, toks1)
+            if defined && q + 1 < t.len && t[q + 1] == ']' {
+                let r = x.enter(.Reference, q)
+                x.add(.ReferenceMarker, q, q + 1)
+                x.add(.ReferenceMarker, q + 1, q + 2)
+                x.exit(r, q + 2)
+                e = q + 2
+            }
+        }
+        end = e
+    }
+    if end == 0 {
+        x.undo(ev1, toks1)
+        x.unknown(flat, s, mut refs)
+        x.undo(ev, toks)
+        x.balance(top)
+        return 0
+    }
+    x.starts.truncate(n - 1)
+    x.unbalanced -= 1
+    x.join(end, ev1 - 1)
+    end
+}
+
+/// Makes a link or image of the events from its opening bracket on.
+fn Inline.join(mut x: Inline, end: u64, close: u64) {
+    let open = close
+    loop {
+        open -= 1
+        let e = x.ev[open]
+        let t = x.toks[(e / 2).to_u64()]
+        if e % 2 == 0 && (t.kind == .LabelImage || t.kind == .LabelLink) && t.flags & BALANCED == 0 { break }
+    }
+    let start = x.toks[(x.ev[open] / 2).to_u64()]
+    let link = start.kind == .LabelLink
+    let skip: u64 = if link { 0 } else { 2 }
+    if link {
+        let i = open
+        while i > 0 {
+            i -= 1
+            let e = x.ev[i]
+            let id = (e / 2).to_u64()
+            let t = x.toks[id]
+            if t.kind == .Link || (t.kind == .LabelLink && t.flags & INACTIVE != 0) { break }
+            if e % 2 == 0 && t.kind == .LabelLink { x.toks[id].flags |= INACTIVE }
+        }
+    }
+    let last = x.toks[(x.ev[close] / 2).to_u64()]
+    let group = x.toks.len().to_u32()
+    x.toks.push(T { kind: if link { .Link } else { .Image }, a: start.a, b: end.to_u32() })
+    x.toks.push(T { kind: .Label, a: start.a, b: last.b })
+    x.toks.push(T { kind: .LabelText, a: start.b, b: last.a })
+    let inner: Vec<u32> = []
+    for i in open + skip + 4..close - 3 { inner.push(x.ev[i]) }
+    x.attend(mut inner)
+    x.merge(mut inner)
+    let out: Vec<u32> = [group * 2, group * 2 + 2]
+    for i in open + 1..open + skip + 3 { out.push(x.ev[i]) }
+    out.push(group * 2 + 4)
+    for e in inner { out.push(e) }
+    out.push(group * 2 + 5)
+    out.push(x.ev[close - 2])
+    out.push(x.ev[close - 1])
+    out.push(group * 2 + 3)
+    for i in close + 1..x.ev.len() { out.push(x.ev[i]) }
+    out.push(group * 2 + 1)
+    x.ev.truncate(open)
+    for e in out { x.ev.push(e) }
+}
+
+fn is_copied(k: Kind) -> bool {
+    match k {
+        .AttentionSequence | .Autolink | .AutolinkEmail | .AutolinkMarker | .AutolinkProtocol | .CodeTextData | .CodeTextPadding
+        | .CodeTextSequence | .Data | .HtmlText | .HtmlTextData | .LineEnding | .MathText | .MathTextData | .MathTextPadding
+        | .MathTextSequence => true
+        _ => false
+    }
+}
+
+/// Notes brackets that look like a reference to nothing.
+fn Inline.unknown(x: Inline, flat: Flat, s: [u8], mut refs: Refs) {
+    let i = x.ev.len()
+    loop {
+        if i == 0 { return }
+        i -= 1
+        let e = x.ev[i]
+        let k = x.toks[(e / 2).to_u64()].kind
+        if e % 2 == 0 && (k == .LabelImage || k == .LabelLink) { break }
+    }
+    let start = flat.src(x.toks[(x.ev[i] / 2).to_u64()].a.to_u64(), false)
+    let end = flat.src(x.toks[(x.ev[x.ev.len() - 1] / 2).to_u64()].b.to_u64(), true)
+    let m = Missing { kind: .UndefinedReferenceShortcut, start, end, from: start, to: end, ev: [] }
+    let text = false
+    let bracket = false
+    for j in i..x.ev.len() {
+        let e = x.ev[j]
+        let t = x.toks[(e / 2).to_u64()]
+        if !is_copied(t.kind) { continue }
+        let a = flat.src(t.a.to_u64(), false)
+        let b = flat.src(t.b.to_u64(), true)
+        m.ev.push(MissingPart { kind: t.kind, exit: e % 2 == 1, start: a, end: b })
+        if e % 2 == 0 && b > a {
+            let p = a.to_u64()
+            while p < b.to_u64() {
+                if s[p] == ']' { bracket = true }
+                let c = class_at(s, p)
+                if c.0 != 1 { text = true }
+                p += c.1
+            }
+        }
+    }
+    let n = refs.missing.len()
+    if n > 0 && refs.missing[n - 1].end == start {
+        if m.ev.len() == 0 {
+            refs.missing[n - 1].kind = .UndefinedReferenceCollapsed
+            refs.missing[n - 1].end = end
+        } else {
+            m.kind = .UndefinedReferenceFull
+            m.start = refs.missing[n - 1].start
+            refs.missing.truncate(n - 1)
+        }
+    }
+    if text && !bracket { refs.missing.push(m) }
+}
+
+fn Inline.size(x: Inline, e: u32) -> u32 {
+    let t = x.toks[(e / 2).to_u64()]
+    t.b - t.a
+}
+
+/// Finds emphasis among runs of `*` and `_`. Runs that stay become text.
+fn Inline.attend(mut x: Inline, mut ev: Vec<u32>) {
+    let any = false
+    for e in ev { if x.toks[(e / 2).to_u64()].kind == .AttentionSequence { any = true } }
+    if !any { return }
+    let i: u64 = 0
+    while i < ev.len() {
+        let c = ev[i]
+        let ct = x.toks[(c / 2).to_u64()]
+        if c % 2 == 1 || ct.kind != .AttentionSequence || ct.flags & CLOSES == 0 {
+            i += 1
+            continue
+        }
+        let o = i
+        while o > 0 {
+            o -= 1
+            let e = ev[o]
+            let t = x.toks[(e / 2).to_u64()]
+            if e % 2 == 0 || t.kind != .AttentionSequence || t.flags & OPENS == 0 || t.mark() != ct.mark() { continue }
+            let a = t.b - t.a
+            let b = ct.b - ct.a
+            if (t.flags & CLOSES != 0 || ct.flags & OPENS != 0) && b % 3 != 0 && (a + b) % 3 == 0 { continue }
+            let use_: u32 = if a > 1 && b > 1 { 2 } else { 1 }
+            let g = x.toks.len().to_u32()
+            let strong = use_ == 2
+            x.toks.push(T { kind: if strong { .Strong } else { .Emphasis }, a: t.b - use_, b: ct.a + use_ })
+            x.toks.push(T { kind: if strong { .StrongSequence } else { .EmphasisSequence }, a: t.b - use_, b: t.b })
+            x.toks.push(T { kind: if strong { .StrongText } else { .EmphasisText }, a: t.b, b: ct.a })
+            x.toks.push(T { kind: if strong { .StrongSequence } else { .EmphasisSequence }, a: ct.a, b: ct.a + use_ })
+            x.toks[(e / 2).to_u64()].b -= use_
+            x.toks[(c / 2).to_u64()].a += use_
+            let next: Vec<u32> = []
+            if a > use_ {
+                next.push(e - 1)
+                next.push(e)
+            }
+            next.push(g * 2)
+            next.push(g * 2 + 2)
+            next.push(g * 2 + 3)
+            next.push(g * 2 + 4)
+            let inner: Vec<u32> = []
+            for j in o + 1..i { inner.push(ev[j]) }
+            x.attend(mut inner)
+            x.merge(mut inner)
+            for y in inner { next.push(y) }
+            next.push(g * 2 + 5)
+            next.push(g * 2 + 6)
+            next.push(g * 2 + 7)
+            next.push(g * 2 + 1)
+            let back: u64 = 0
+            if b > use_ {
+                back = 2
+                next.push(c)
+                next.push(c + 1)
+            }
+            let after = o - 1 + next.len() - back
+            for j in i + 2..ev.len() { next.push(ev[j]) }
+            ev.truncate(o - 1)
+            for y in next { ev.push(y) }
+            i = after - 1
+            break
+        }
+        i += 1
+    }
+    for e in ev {
+        let id = (e / 2).to_u64()
+        if x.toks[id].kind == .AttentionSequence { x.toks[id].kind = .Data }
+    }
+}
+
+fn T.mark(t: T) -> u8 { t.flags >> 6 }
+
+/// Joins neighbouring pieces of plain text.
+fn Inline.merge(mut x: Inline, mut ev: Vec<u32>) {
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < ev.len() {
+        let e = ev[i]
+        ev[to] = e
+        to += 1
+        i += 1
+        if x.toks[(e / 2).to_u64()].kind != .Data { continue }
+        let last = e
+        while i < ev.len() && x.toks[(ev[i] / 2).to_u64()].kind == .Data {
+            last = ev[i]
+            i += 1
+        }
+        x.toks[(e / 2).to_u64()].b = x.toks[(last / 2).to_u64()].b
+        ev[to] = e + 1
+        to += 1
+    }
+    ev.truncate(to)
+}
+
+/// Splits the spaces at the ends of lines from the text.
+fn Inline.suffixes(mut x: Inline, t: [u8], mut ev: Vec<u32>, label: bool) {
+    let at: Vec<u32> = []
+    let i: u64 = 1
+    while i < ev.len() {
+        let end = i + 1 == ev.len()
+        let id = (ev[i] / 2).to_u64()
+        if ev[i] % 2 == 1 && x.toks[id].kind == .Data && (end || x.toks[(ev[i + 1] / 2).to_u64()].kind == .LineEnding) && !(end && label) {
+            let d = x.toks[id]
+            let p = d.b.to_u64()
+            let tabs = false
+            while p > d.a.to_u64() && is_sp(t[p - 1]) {
+                p -= 1
+                if t[p] == '\t' { tabs = true }
+            }
+            let n = d.b.to_u64() - p
+            if n > 0 {
+                let kind: Kind = if end || tabs || n < 2 { .LineSuffix } else { .HardBreakTrailing }
+                if p == d.a.to_u64() { x.toks[id].kind = kind }
+                else {
+                    x.toks[id].b = p.to_u32()
+                    at.push(i.to_u32() + 1)
+                    at.push(x.toks.len().to_u32())
+                    x.toks.push(T { kind, a: p.to_u32(), b: d.b })
+                }
+            }
+        }
+        i += 1
+    }
+    if at.len() == 0 { return }
+    let out: Vec<u32> = Vec.with_capacity(ev.len() + at.len())
+    let k: u64 = 0
+    for j in 0..ev.len() + 1 {
+        if k < at.len() && at[k].to_u64() == j {
+            out.push(at[k + 1] * 2)
+            out.push(at[k + 1] * 2 + 1)
+            k += 2
+        }
+        if j < ev.len() { out.push(ev[j]) }
+    }
+    ev = out
+}
+
+/// Brackets that open nothing become text.
+fn Inline.unlabel(mut x: Inline, mut ev: Vec<u32>) {
+    let to: u64 = 0
+    let i: u64 = 0
+    while i < ev.len() {
+        let e = ev[i]
+        ev[to] = e
+        to += 1
+        let id = (e / 2).to_u64()
+        let k = x.toks[id].kind
+        if k == .LabelImage || k == .LabelLink {
+            x.toks[id].kind = .Data
+            i += if k == .LabelImage { 4 } else { 2 }
+        }
+        i += 1
+    }
+    ev.truncate(to)
+}
+
+/// Reads a whole text.
+fn Inline.read(mut x: Inline, t: [u8], flat: Flat, s: [u8], label: bool, mut refs: Refs) {
+    let n = t.len
+    let p: u64 = 0
+    // Plain text since here.
+    let d: u64 = 0
+    while p < n {
+        let c = t[p]
+        if c >= 128 || is_alpha(c) && p > 0 && is_alpha(t[p - 1]) {
+            p += 1
+            continue
+        }
+        let ev = x.ev.len()
+        let toks = x.toks.len()
+        let end: u64 = 0
+        if is_atext(c) && x.unbalanced == 0 {
+            let prev: u8 = if p == 0 { ' ' } else { t[p - 1] }
+            if prev != '/' && !is_atext(prev) { end = email_end(t, p) }
+            if end == 0 && (c == 'h' || c == 'H') { end = protocol_end(t, p) }
+            if end == 0 && (c == 'w' || c == 'W') && (is_ws(prev) || in_set(prev, "(*_[]~")) { end = www_end(t, p) }
+            if end > 0 {
+                if d < p { x.add(.Data, d, p) }
+                x.add(.LiteralAutolink, p, end)
+                p = end
+                d = p
+                continue
+            }
+        }
+        match c {
+            '\n' | '!' | '&' | '*' | '_' | '<' | '[' | '\\' | ']' | '`' | '$' => ()
+            _ => {
+                p += 1
+                continue
+            }
+        }
+        if d < p { x.add(.Data, d, p) }
+        let ev1 = x.ev.len()
+        match c {
+            '\n' => { end = x.line_ending(t, p) }
+            '!' => {
+                if p + 1 < n && t[p + 1] == '[' {
+                    let id = x.enter(.LabelImage, p)
+                    x.add(.LabelImageMarker, p, p + 1)
+                    x.add(.LabelMarker, p + 1, p + 2)
+                    x.exit(id, p + 2)
+                    x.start(id)
+                    end = p + 2
+                }
+            }
+            '[' => {
+                end = x.note(t, p, refs.notes)
+                if end == 0 {
+                    let id = x.enter(.LabelLink, p)
+                    x.add(.LabelMarker, p, p + 1)
+                    x.exit(id, p + 1)
+                    x.start(id)
+                    end = p + 1
+                }
+            }
+            ']' => {
+                end = x.bracket(t, p, flat, s, mut refs)
+                if end == 0 { end = x.late_note(t, p, refs.notes) }
+            }
+            '&' => {
+                end = reference_end(t, p)
+                if end > 0 { x.add(.CharacterReference, p, end) }
+            }
+            '*' | '_' => {
+                end = p + run(t, p, n)
+                let before = class_before(t, p)
+                let after = class_at(t, end).0
+                let open = after == 0 || (after == 2 && before != 0)
+                let close = before == 0 || (before == 2 && after != 0)
+                let flags: u8 = 0
+                if open && (c == '*' || before != 0 || !close) { flags |= OPENS }
+                if close && (c == '*' || after != 0 || !open) { flags |= CLOSES }
+                if c == '_' { flags |= 64 }
+                let id = x.add(.AttentionSequence, p, end)
+                x.toks[id.to_u64()].flags = flags
+                if !x.attention {
+                    x.attention = true
+                    x.labels_first = x.labels
+                }
+            }
+            '<' => {
+                end = x.autolink(t, p)
+                if end == 0 { end = x.tag(t, p) }
+            }
+            '\\' => {
+                if p + 1 < n && t[p + 1] == '\n' {
+                    end = p + 1
+                    x.add(.HardBreakEscape, p, end)
+                } else if p + 1 < n && is_mark(t[p + 1]) {
+                    end = p + 2
+                    let id = x.enter(.CharacterEscape, p)
+                    x.add(.EscapeMarker, p, p + 1)
+                    x.add(.CharacterEscapeValue, p + 1, end)
+                    x.exit(id, end)
+                }
+            }
+            _ => {
+                let escaped = ev1 > 0 && x.toks[(x.ev[ev1 - 1] / 2).to_u64()].kind == .CharacterEscape
+                if p == 0 || t[p - 1] != c || escaped {
+                    end = if c == '`' { x.code(t, p, .CodeText, .CodeTextSequence, .CodeTextData, .CodeTextPadding) }
+                        else { x.code(t, p, .MathText, .MathTextSequence, .MathTextData, .MathTextPadding) }
+                }
+            }
+        }
+        if end == 0 {
+            x.undo(ev, toks)
+            p += 1
+            continue
+        }
+        p = end
+        d = p
+    }
+    if d < n { x.add(.Data, d, n) }
+    let ev = std.mem.take(mut x.ev)
+    x.merge(mut ev)
+    x.suffixes(t, mut ev, label)
+    if x.labels && x.labels_first { x.unlabel(mut ev) }
+    if x.attention { x.attend(mut ev) }
+    if x.labels && !x.labels_first { x.unlabel(mut ev) }
+    x.ev = ev
+}
+
+fn Inline.start(mut x: Inline, id: u32) {
+    x.starts.push(id)
+    x.unbalanced += 1
+    if !x.labels {
+        x.labels = true
+        if !x.attention { x.labels_first = true }
+    }
+}
+
+/// Puts plain text with escapes and character references into the open token.
+fn Parser.string(mut b: Parser, s: [u8], a: u64, z: u64) {
+    let p = a
+    let d = a
+    let t = s[..z]
+    while p < z {
+        let end: u64 = 0
+        if t[p] == '\\' && p + 1 < z && is_mark(t[p + 1]) { end = p + 2 }
+        else if t[p] == '&' { end = reference_end(t, p) }
+        if end == 0 {
+            p += 1
+            continue
+        }
+        if d < p { b.tree.leaf(.Data, d.to_u32(), p.to_u32()) }
+        if t[p] == '&' { b.tree.leaf(.CharacterReference, p.to_u32(), end.to_u32()) }
+        else {
+            let at = p.to_u32()
+            b.tree.open(.CharacterEscape, at)
+            b.tree.leaf(.EscapeMarker, at, at + 1)
+            b.tree.leaf(.CharacterEscapeValue, at + 1, at + 2)
+            b.tree.close(at + 2)
+        }
+        p = end
+        d = p
+    }
+    if d < z { b.tree.leaf(.Data, d.to_u32(), z.to_u32()) }
+    ()
+}
+
+/// Puts tokens of a text into the open token, with the container tokens between its lines.
+fn Parser.emit(mut b: Parser, s: [u8], x: Inline, flat: Flat) {
+    let i: u64 = 0
+    while i < x.ev.len() {
+        let e = x.ev[i]
+        let t = x.toks[(e / 2).to_u64()]
+        if e % 2 == 1 {
+            b.tree.close(flat.src(t.b.to_u64(), true))
+            i += 1
+            continue
+        }
+        let a = flat.src(t.a.to_u64(), false)
+        if i + 1 < x.ev.len() && x.ev[i + 1] == e + 1 {
+            let z = flat.src(t.b.to_u64(), true)
+            if t.kind == .ChunkString { b.string(s, a.to_u64(), z.to_u64()) } else { b.tree.leaf(t.kind, a, z) }
+            if !flat.direct && z > a && s[z.to_u64() - 1] == '\n' && t.b < flat.len {
+                let g = flat.segs[flat.piece(t.b, false)]
+                b.put(g.lead0.to_u64(), g.lead1.to_u64())
+                if g.rest && !is_sp(s[g.start.to_u64()]) { b.tree.leaf(.LinePrefix, g.start, g.start) }
+            }
+            i += 2
+            continue
+        }
+        b.tree.open(t.kind, a)
+        i += 1
+    }
+}
+
+/// Reads all texts, now that the definitions are known.
+fn Parser.texts(mut b: Parser, s: [u8]) {
+    let jobs = std.mem.take(mut b.jobs)
+    let segs = std.mem.take(mut b.segs)
+    let refs = Refs { defined: std.mem.take(mut b.defined), notes: std.mem.take(mut b.notes), missing: [] }
+    let x = Inline { inner: b.inner }
+    let f = Flat {}
+    for j in jobs {
+        let g = segs[j.seg0.to_u64()..j.seg1.to_u64()]
+        f.load(s, g)
+        x.clear()
+        b.tree.cur = j.node
+        x.read(f.text(s), f, s, j.label, mut refs)
+        b.emit(s, x, f)
+    }
+    b.tree.cur = 0
+    for m in refs.missing {
+        b.tree.open(m.kind, m.start)
+        b.tree.open(.UndefinedReference, m.from)
+        for e in m.ev {
+            if e.exit { b.tree.close(e.end) } else { b.tree.open(e.kind, e.start) }
+        }
+        b.tree.close(m.to)
+        b.tree.close(m.end)
+    }
+}

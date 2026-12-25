@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: MIT
+// Token names follow micromark, Copyright (c) Titus Wormer.
+
+/// The tokens of a document: what each piece is, where it starts and ends, and what holds it.
+namespace mdlint
+
+/// Names of micromark's tokens, in the same words.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Root
+    AtxHeading
+    AtxHeadingSequence
+    AtxHeadingText
+    AttentionSequence
+    Autolink
+    AutolinkEmail
+    AutolinkMarker
+    AutolinkProtocol
+    BlockQuote
+    BlockQuoteMarker
+    BlockQuotePrefix
+    BlockQuotePrefixWhitespace
+    CharacterEscape
+    CharacterEscapeValue
+    CharacterReference
+    ChunkString
+    CodeFenced
+    CodeFencedFence
+    CodeFencedFenceInfo
+    CodeFencedFenceMeta
+    CodeFencedFenceSequence
+    CodeFlowValue
+    CodeIndented
+    CodeText
+    CodeTextData
+    CodeTextPadding
+    CodeTextSequence
+    Content
+    Data
+    Definition
+    DefinitionDestination
+    DefinitionDestinationLiteral
+    DefinitionDestinationLiteralMarker
+    DefinitionDestinationRaw
+    DefinitionDestinationString
+    DefinitionLabel
+    DefinitionLabelMarker
+    DefinitionLabelString
+    DefinitionMarker
+    DefinitionTitle
+    DefinitionTitleMarker
+    DefinitionTitleString
+    DirectiveContainer
+    DirectiveContainerContent
+    DirectiveContainerFence
+    DirectiveLeaf
+    DirectiveLabelString
+    Emphasis
+    EmphasisSequence
+    EmphasisText
+    EscapeMarker
+    GfmFootnoteCall
+    GfmFootnoteCallLabelMarker
+    GfmFootnoteCallMarker
+    GfmFootnoteCallString
+    GfmFootnoteDefinition
+    GfmFootnoteDefinitionIndent
+    GfmFootnoteDefinitionLabel
+    GfmFootnoteDefinitionLabelMarker
+    GfmFootnoteDefinitionLabelString
+    GfmFootnoteDefinitionMarker
+    GfmFootnoteDefinitionWhitespace
+    HardBreakEscape
+    HardBreakTrailing
+    HtmlFlow
+    HtmlFlowData
+    HtmlText
+    HtmlTextData
+    Image
+    Label
+    LabelEnd
+    LabelImage
+    LabelImageMarker
+    LabelLink
+    LabelMarker
+    LabelText
+    LineEnding
+    LineEndingBlank
+    LinePrefix
+    LineSuffix
+    Link
+    ListItemIndent
+    ListItemMarker
+    ListItemPrefix
+    ListItemPrefixWhitespace
+    ListItemValue
+    ListOrdered
+    ListUnordered
+    LiteralAutolink
+    MathFlow
+    MathFlowFence
+    MathFlowValue
+    MathText
+    MathTextData
+    MathTextPadding
+    MathTextSequence
+    Paragraph
+    Reference
+    ReferenceMarker
+    ReferenceString
+    Resource
+    ResourceDestination
+    ResourceDestinationLiteral
+    ResourceDestinationLiteralMarker
+    ResourceDestinationRaw
+    ResourceDestinationString
+    ResourceMarker
+    ResourceTitle
+    ResourceTitleMarker
+    ResourceTitleString
+    SetextHeading
+    SetextHeadingLine
+    SetextHeadingText
+    Space
+    Strong
+    StrongSequence
+    StrongText
+    Table
+    TableBody
+    TableCellDivider
+    TableContent
+    TableData
+    TableDelimiter
+    TableDelimiterFiller
+    TableDelimiterMarker
+    TableDelimiterRow
+    TableHead
+    TableHeader
+    TableRow
+    ThematicBreak
+    UndefinedReference
+    UndefinedReferenceCollapsed
+    UndefinedReferenceFull
+    UndefinedReferenceShortcut
+    Whitespace
+}
+
+/// No token.
+pub const NONE: u32 = 0xffff_ffff
+
+/// A token while the tree grows. Offsets are bytes of the source.
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    pub html: bool = false
+    pub start: u32
+    pub end: u32
+    pub parent: u32 = NONE
+    pub next: u32 = NONE
+    pub prev: u32 = NONE
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    /// The open token new ones go into.
+    pub cur: u32 = 0
+    /// Marks tokens read again from inside an HTML block.
+    pub html: bool = false
+}
+
+pub fn Tree.new() -> Tree {
+    let t = Tree {}
+    t.nodes.push(Node { kind: .Root, start: 0, end: 0 })
+    t
+}
+
+fn Tree.link(mut t: Tree, parent: u32, id: u32) {
+    let last = t.nodes[parent.to_u64()].last
+    t.nodes[id.to_u64()].parent = parent
+    t.nodes[id.to_u64()].prev = last
+    t.nodes[id.to_u64()].next = NONE
+    if last == NONE { t.nodes[parent.to_u64()].first = id } else { t.nodes[last.to_u64()].next = id }
+    t.nodes[parent.to_u64()].last = id
+}
+
+/// Adds a finished token to the open one.
+pub fn Tree.leaf(mut t: Tree, kind: Kind, start: u32, end: u32) -> u32 {
+    let id = t.nodes.len().to_u32()
+    t.nodes.push(Node { kind, start, end, html: t.html })
+    t.link(t.cur, id)
+    id
+}
+
+pub fn Tree.open(mut t: Tree, kind: Kind, start: u32) -> u32 {
+    let id = t.leaf(kind, start, start)
+    t.cur = id
+    id
+}
+
+pub fn Tree.close(mut t: Tree, end: u32) {
+    let c = t.cur.to_u64()
+    t.nodes[c].end = end
+    t.cur = t.nodes[c].parent
+}
+
+/// Closes a container. Line endings at its end move out behind it.
+pub fn Tree.close_container(mut t: Tree, end: u32) {
+    let c = t.cur
+    let parent = t.nodes[c.to_u64()].parent
+    t.nodes[c.to_u64()].end = end
+    t.cur = parent
+    let at = t.nodes[c.to_u64()].last
+    let from: u32 = NONE
+    while at != NONE {
+        let k = t.nodes[at.to_u64()].kind
+        if k == .LineEnding || k == .LineEndingBlank {
+            if from != NONE { t.nodes[from.to_u64()].kind = .LineEndingBlank }
+            t.nodes[at.to_u64()].kind = .LineEnding
+            from = at
+        } else if k != .LinePrefix && k != .ListItemIndent { break }
+        at = t.nodes[at.to_u64()].prev
+    }
+    if from == NONE { return }
+    t.nodes[c.to_u64()].end = t.nodes[from.to_u64()].start
+    let before = t.nodes[from.to_u64()].prev
+    t.nodes[c.to_u64()].last = before
+    if before == NONE { t.nodes[c.to_u64()].first = NONE } else { t.nodes[before.to_u64()].next = NONE }
+    let move_at = from
+    while move_at != NONE {
+        let next = t.nodes[move_at.to_u64()].next
+        t.link(parent, move_at)
+        move_at = next
+    }
+}
+
+/// A token of the finished tree, in reading order. Its children follow it, up to `next`.
+@derive(Copy)
+pub struct Tok {
+    pub kind: Kind
+    /// Read again from inside an HTML block.
+    pub html: bool
+    pub start: u32
+    pub end: u32
+    pub parent: u32
+    pub next: u32
+    /// Lines count from 1.
+    pub line: u32
+    pub end_line: u32
+}
+
+/// Lays the tree out in reading order. The root is token 0.
+pub fn Tree.flatten(t: Tree, starts: [u32]) -> Vec<Tok> {
+    let out: Vec<Tok> = Vec.with_capacity(t.nodes.len())
+    let at: u32 = 0
+    let parent: u32 = NONE
+    let line: u64 = 0
+    loop {
+        let n = t.nodes[at.to_u64()]
+        while line + 1 < starts.len && starts[line + 1] <= n.start { line += 1 }
+        while line > 0 && starts[line] > n.start { line -= 1 }
+        let e = line
+        while e + 1 < starts.len && starts[e + 1] <= n.end { e += 1 }
+        let id = out.len().to_u32()
+        out.push(Tok { kind: n.kind, html: n.html, start: n.start, end: n.end, parent, next: 0, line: line.to_u32() + 1, end_line: e.to_u32() + 1 })
+        if n.first != NONE {
+            at = n.first
+            parent = id
+            continue
+        }
+        out[id.to_u64()].next = id + 1
+        let up = at
+        while up != 0 && t.nodes[up.to_u64()].next == NONE {
+            up = t.nodes[up.to_u64()].parent
+            out[parent.to_u64()].next = out.len().to_u32()
+            if up == 0 { return out }
+            parent = out[parent.to_u64()].parent
+        }
+        if up == 0 { return out }
+        at = t.nodes[up.to_u64()].next
+    }
+}

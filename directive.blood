@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT
+// The rules follow micromark-extension-directive, Copyright (c) Titus Wormer.
+
+/// Directives: `:::note` blocks and `::video` lines.
+namespace mdlint
+
+/// The end of a directive's name, or 0.
+fn name_end(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from
+    while p < end {
+        let n = class_at(s, p)
+        if n.0 == 1 { break }
+        if n.0 == 2 && (p == from || (s[p] != '-' && s[p] != '_')) { break }
+        p += n.1
+    }
+    if p == from || s[p - 1] == '-' || s[p - 1] == '_' { 0 } else { p }
+}
+
+/// The end of `[label]`, or 0.
+fn label_close(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from + 1
+    let deep: u64 = 0
+    while p < end {
+        if s[p] == '[' {
+            deep += 1
+            if deep > 32 { return 0 }
+        } else if s[p] == ']' {
+            if deep == 0 { return p + 1 }
+            deep -= 1
+        } else if s[p] == '\\' && p + 1 < end && (s[p + 1] == '[' || s[p + 1] == ']' || s[p + 1] == '\\') { p += 1 }
+        p += 1
+    }
+    0
+}
+
+fn in_set(c: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == c { return true } }
+    false
+}
+
+/// The end of `{attributes}`, or 0.
+fn attributes_close(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from + 1
+    while p < end {
+        let c = s[p]
+        if is_sp(c) {
+            p += 1
+            continue
+        }
+        if c == '}' { return p + 1 }
+        if c == '#' || c == '.' {
+            p += 1
+            if p >= end || in_set(s[p], "\"#'.<=>`}") || is_sp(s[p]) { return 0 }
+            while p < end && !is_sp(s[p]) && !in_set(s[p], "#.}") {
+                if in_set(s[p], "\"'<=>`") { return 0 }
+                p += 1
+            }
+            continue
+        }
+        let n = class_at(s, p)
+        if n.0 == 1 || (n.0 == 2 && c != '-' && c != '_') { return 0 }
+        while p < end {
+            let m = class_at(s, p)
+            if m.0 == 1 || (m.0 == 2 && !in_set(s[p], "-.:_")) { break }
+            p += m.1
+        }
+        let q = p
+        while q < end && is_sp(s[q]) { q += 1 }
+        if q >= end || s[q] != '=' { continue }
+        p = q + 1
+        while p < end && is_sp(s[p]) { p += 1 }
+        if p >= end || in_set(s[p], "<=>`}") { return 0 }
+        if s[p] == '"' || s[p] == '\'' {
+            let m = s[p]
+            p += 1
+            while p < end && s[p] != m { p += 1 }
+            if p >= end { return 0 }
+            p += 1
+            if p < end && s[p] != '}' && !is_sp(s[p]) { return 0 }
+            continue
+        }
+        while p < end && s[p] != '}' && !is_sp(s[p]) {
+            if in_set(s[p], "\"'<=>`") { return 0 }
+            p += 1
+        }
+    }
+    0
+}
+
+/// Whether `name[label]{attributes}` fills the rest of the line.
+fn directive_ok(s: [u8], from: u64, end: u64) -> bool {
+    let p = name_end(s, from, end)
+    if p == 0 { return false }
+    if p < end && s[p] == '[' {
+        p = label_close(s, p, end)
+        if p == 0 { return false }
+    }
+    if p < end && s[p] == '{' {
+        p = attributes_close(s, p, end)
+        if p == 0 { return false }
+    }
+    blank(s, end, Cur { pos: p })
+}
+
+fn Parser.directive_label(mut b: Parser, s: [u8], from: u64, end: u64) {
+    let p = name_end(s, from + run(s, from, end), end)
+    if p < end && s[p] == '[' {
+        let z = label_close(s, p, end) - 1
+        if z > p + 1 {
+            let id = b.tree.leaf(.DirectiveLabelString, p.to_u32() + 1, z.to_u32())
+            b.job(id, p + 1, z, true)
+        }
+    }
+}
+
+/// Takes a line of an open block. The block's text is read when it ends.
+fn Parser.directive_line(mut b: Parser, s: [u8], given: Line) -> bool {
+    let l = given
+    if l.lazy {
+        if b.f.waiting.len() > 0 { b.f.waiting[b.f.waiting.len() - 1].eol = false }
+        b.close_directive(s, b.f.text_end)
+        return false
+    }
+    if !b.f.body && !l.eol && l.cur.pos >= l.end { return true }
+    if !b.f.body {
+        b.flush()
+        b.put(l.lead0, l.lead1)
+        l.lead0 = b.leads.len()
+        l.lead1 = l.lead0
+        b.tree.open(.DirectiveContainerContent, l.cur.pos.to_u32())
+        b.f.body = true
+    }
+    let c = l.cur
+    let n = spaces(s, l.end, mut c, b.few())
+    if c.rest == 0 && c.pos < l.end && s[c.pos] == ':' {
+        let size = run(s, c.pos, l.end)
+        if size >= b.f.size && blank(s, l.end, Cur { pos: c.pos + size }) {
+            b.nest(s)
+            b.put(l.lead0, l.lead1)
+            if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32()) }
+            b.tree.leaf(.DirectiveContainerFence, c.pos.to_u32(), l.end.to_u32())
+            b.tree.close(l.end.to_u32())
+            b.tree.close(l.end.to_u32())
+            b.f.state = .Idle
+            b.f.body = false
+            b.hold(l)
+            return true
+        }
+    }
+    let from = l.cur.pos
+    if spaces(s, l.end, mut l.cur, b.f.indent) > 0 {
+        b.lead(.LinePrefix, false, from, l.cur.pos)
+        l.lead1 = b.leads.len()
+    }
+    b.f.waiting.push(l)
+    b.hold(l)
+    true
+}
+
+/// Reads the kept lines as a document of their own.
+fn Parser.nest(mut b: Parser, s: [u8]) {
+    let lines = std.mem.take(mut b.f.waiting)
+    if lines.len() == 0 { return }
+    let old = std.mem.replace(mut b.f, Flow {})
+    for l in lines { b.line(s, l) }
+    b.finish(s)
+    b.f = old
+    b.f.eol = NONE
+}
+
+fn Parser.close_directive(mut b: Parser, s: [u8], at: u64) {
+    let eol = b.f.eol
+    if b.f.body {
+        b.nest(s)
+        b.tree.close(at.to_u32())
+        b.f.eol = eol
+    }
+    b.tree.close(at.to_u32())
+    b.f.body = false
+    b.f.state = .Idle
+}
+
+/// Ends the block where the text ends.
+fn Parser.end_directive(mut b: Parser, s: [u8], at: u64) {
+    if !b.f.body { b.flush() }
+    b.close_directive(s, at)
+    b.f.eol = NONE
+}

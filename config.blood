@@ -1,0 +1,366 @@
+// SPDX-License-Identifier: MIT
+// Follows markdownlint and markdownlint-cli, Copyright (c) David Anson and Igor Shubovych.
+
+/// Reads the configuration: JSON with comments, TOML or YAML, and the files it extends.
+namespace mdlint
+
+/// Reads JSON with comments and commas at the end.
+struct Json {
+    t: [u8]
+    p: u64 = 0
+    bad: bool = false
+}
+
+fn Json.skip(mut j: Json) {
+    while j.p < j.t.len {
+        let c = j.t[j.p]
+        if plain_space(c) || c == 11 { j.p += 1 }
+        else if starts(j.t[j.p..], b"//") { while j.p < j.t.len && j.t[j.p] != '\n' { j.p += 1 } }
+        else if starts(j.t[j.p..], b"/*") {
+            let .Some(e) = find(j.t, b"*/", j.p + 2) else {
+                j.bad = true
+                j.p = j.t.len
+                return
+            }
+            j.p = e + 2
+        } else { return }
+    }
+}
+
+fn Json.at(j: Json, c: u8) -> bool { j.p < j.t.len && j.t[j.p] == c }
+
+fn Json.string(mut j: Json) -> str {
+    let out = std.bytes.Bytes.new()
+    j.p += 1
+    while j.p < j.t.len && j.t[j.p] != '"' && j.t[j.p] != '\n' {
+        let c = j.t[j.p]
+        j.p += 1
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if j.p >= j.t.len { break }
+        let e = j.t[j.p]
+        j.p += 1
+        if e == 'n' { out.push_byte('\n') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == 'u' {
+            let c1 = j.hex()
+            if c1 >= 0xd800 && c1 < 0xdc00 && starts(j.t[j.p..], b"\\u") {
+                j.p += 2
+                let c2 = j.hex()
+                c1 = if c2 >= 0xdc00 && c2 < 0xe000 { 0x10000 + ((c1 - 0xd800) << 10) + (c2 - 0xdc00) } else { 0xfffd }
+            }
+            push_char(mut out, if c1 >= 0xd800 && c1 < 0xe000 { 0xfffd } else { c1 })
+        } else if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else { j.bad = true }
+    }
+    if j.at('"') { j.p += 1 } else { j.bad = true }
+    out.into_str_lossy()
+}
+
+fn push_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 {
+        out.push_byte((0xc0 | c >> 6).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        if c < 0x10000 { out.push_byte((0xe0 | c >> 12).to_u8()) }
+        else {
+            out.push_byte((0xf0 | c >> 18).to_u8())
+            out.push_byte((0x80 | (c >> 12 & 63)).to_u8())
+        }
+        out.push_byte((0x80 | (c >> 6 & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+fn Json.hex(mut j: Json) -> u32 {
+    let n: u32 = 0
+    for _ in 0..4 {
+        if j.p >= j.t.len || !std.text.is_ascii_hexdigit(j.t[j.p]) {
+            j.bad = true
+            return 0xfffd
+        }
+        let c = j.t[j.p]
+        n = n * 16 + (if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }).to_u32()
+        j.p += 1
+    }
+    n
+}
+
+fn Json.value(mut j: Json, deep: u64) -> Value {
+    j.skip()
+    if j.bad || j.p >= j.t.len || deep > 200 {
+        j.bad = true
+        return .Null
+    }
+    let c = j.t[j.p]
+    if c == '"' { return .Str(j.string()) }
+    if c == '{' || c == '[' {
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        let list: Vec<Value> = []
+        let map: Value = .Map([])
+        j.p += 1
+        loop {
+            j.skip()
+            if j.at(close) { break }
+            if c == '{' {
+                if !j.at('"') {
+                    j.bad = true
+                    return .Null
+                }
+                let key = j.string()
+                j.skip()
+                if !j.at(':') {
+                    j.bad = true
+                    return .Null
+                }
+                j.p += 1
+                map.set(key, j.value(deep + 1))
+            } else { list.push(j.value(deep + 1)) }
+            j.skip()
+            if j.bad { return .Null }
+            if j.at(',') { j.p += 1 }
+            else if !j.at(close) {
+                j.bad = true
+                return .Null
+            }
+        }
+        j.p += 1
+        return if c == '{' { map } else { .List(move list) }
+    }
+    let e = j.p
+    while e < j.t.len && (std.text.is_ascii_alnum(j.t[e]) || j.t[e] == '-' || j.t[e] == '+' || j.t[e] == '.') { e += 1 }
+    let word = copy(j.t[j.p..e])
+    j.p = e
+    if word == "true" { return .Bool(true) }
+    if word == "false" { return .Bool(false) }
+    if word == "null" { return .Null }
+    if word.len() > 0 && (c == '-' || (c >= '0' && c <= '9')) && is_number(word) { return .Num(std.num.parse_f64(word) ?? 0.0) }
+    j.bad = true
+    .Null
+}
+
+fn is_number(s: str) -> bool {
+    try {
+        let _ = std.num.parse_f64(s)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+fn parse_json(t: [u8]) -> Option<Value> {
+    let j = Json { t }
+    let v = j.value(0)
+    j.skip()
+    if j.bad || j.p < t.len { .None } else { .Some(move v) }
+}
+
+fn from_toml(v: toml.Value) -> Value {
+    match v {
+        .Str { v } => .Str(v.clone())
+        .Int { v } => .Num(v.to_f64())
+        .Float { v } => .Num(v)
+        .Bool { v } => .Bool(v)
+        .DateTime { raw, .. } => .Str(raw.clone())
+        .Array { items } => {
+            let l: Vec<Value> = []
+            for x in items { l.push(from_toml(x)) }
+            .List(move l)
+        }
+        .Table { entries } => {
+            let m: Vec<Entry> = []
+            for e in entries { m.push(Entry { key: e.key.clone(), value: from_toml(e.value) }) }
+            .Map(move m)
+        }
+    }
+}
+
+fn from_yaml(d: yaml.Doc, id: yaml.NodeId, deep: u64) -> Value {
+    let n = d.resolve(id) ?? id
+    if deep > 200 { return .Null }
+    match d.kind(n) {
+        .Map => {
+            let m: Value = .Map([])
+            let c = d.first_child(n)
+            while c is .Some(k) {
+                let .Some(v) = d.next_child(n, k) else { break }
+                let key = d.as_str(k) ?? ""
+                let x = from_yaml(d, v, deep + 1)
+                if key == "<<" {
+                    if x is .Map(more) { for e in more { if m.get(e.key).is_none() { m.set(e.key, e.value.clone()) } } }
+                } else { m.set(key, move x) }
+                c = d.next_child(n, v)
+            }
+            m
+        }
+        .Seq => {
+            let l: Vec<Value> = []
+            let c = d.first_child(n)
+            while c is .Some(k) {
+                l.push(from_yaml(d, k, deep + 1))
+                c = d.next_child(n, k)
+            }
+            .List(move l)
+        }
+        _ => {
+            if d.is_null(n) { return .Null }
+            if d.as_bool(n) is .Some(b) { return .Bool(b) }
+            if d.as_f64(n) is .Some(x) { return .Num(x) }
+            .Str(d.as_str(n) ?? "")
+        }
+    }
+}
+
+/// Reads a configuration in any of the formats. Nothing if none of them fits.
+pub fn parse_config(text: str) -> Option<Value> {
+    let v: Option<Value> = parse_json(text)
+    if v.is_none() {
+        v = try { .Some(from_toml(toml.parse(text)?)) } catch { toml.Error { .. } => .None }
+    }
+    if v.is_none() {
+        v = try {
+            let d = yaml.parse(text)?
+            if d.root_id() is .Some(root) { .Some(from_yaml(d, root, 0)) } else { .Some(.Null) }
+        } catch { yaml.Error { .. } => .None }
+    }
+    let .Some(x) = v else { return .None }
+    if x is .Map(_) { .Some(move x) } else { .Some(.Map([])) }
+}
+
+/// A configuration that can't be read.
+pub struct BadConfig { pub why: str }
+
+pub fn why(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT: no such file or directory"
+        .Denied => "EACCES: permission denied"
+        .IsDir => "EISDIR: illegal operation on a directory"
+        .NotDir => "ENOTDIR: not a directory"
+        k => "$k"
+    }
+}
+
+/// Reads a file of the configuration with what it extends.
+pub fn read_config(path: str, deep: u64) -> Value needs { std.sys.Fs, std.sys.Env } fails { BadConfig } {
+    let text = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut text)? } catch {
+        std.sys.IoError { kind, .. } => { fail BadConfig { why: "${why(kind)}, open '$path'" } }
+    }
+    let .Some(v) = parse_config(text.into_str_lossy()) else { fail BadConfig { why: "Unable to parse '$path': it is no valid JSON, TOML or YAML" } }
+    if v.get("extends") is .Some(more) && more.is_true() {
+        if deep > 50 { fail BadConfig { why: "Too many files extend each other in '$path'" } }
+        let name = more.to_text()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let next = if name == "~" || name.starts_with("~/") { "$home${copy(raw(name)[1..])}" } else if name.starts_with("/") { name } else {
+            let dir = std.path.parent(path) ?? ""
+            absolute(std.sys.Fs.resolve(".") ?? "/", if dir.len() == 0 { name } else { "$dir/$name" })
+        }
+        let base = read_config(next, deep + 1)?
+        if v is .Map(own) { for e in own { if e.key != "extends" { base.set(e.key, e.value.clone()) } } }
+        return base
+    }
+    v
+}
+
+/// Puts one configuration over another, also inside the options of a rule.
+fn merge(mut a: Value, b: Value) {
+    let .Map(m) = b else { return }
+    for e in m {
+        if e.value is .Map(_) && a.get(e.key) is .Some(old) && old is .Map(_) {
+            let x = old.clone()
+            merge(mut x, e.value)
+            a.set(e.key, move x)
+        } else { a.set(e.key, e.value.clone()) }
+    }
+}
+
+/// Reads the plain `key = value` form of an rc file.
+fn parse_ini(t: [u8]) -> Value {
+    let out: Value = .Map([])
+    let section = ""
+    let begin = line_starts(t)
+    for i in 1..begin.len() + 1 {
+        let l = trim(cut(t, begin.view_of(), i))
+        if l.len == 0 || l[0] == ';' || l[0] == '#' { continue }
+        if l[0] == '[' && l[l.len - 1] == ']' {
+            section = copy(trim(l[1..l.len - 1]))
+            if out.get(section).is_none() { out.set(section, .Map([])) }
+            continue
+        }
+        let e: u64 = 0
+        while e < l.len && l[e] != '=' { e += 1 }
+        let key = copy(trim(l[..e]))
+        let v: Value = .Bool(true)
+        if e < l.len {
+            let s = trim(l[e + 1..])
+            if s.len > 1 && (s[0] == '"' || s[0] == '\'') && s[s.len - 1] == s[0] { s = s[1..s.len - 1] }
+            v = if s.eq(b"true") { .Bool(true) } else if s.eq(b"false") { .Bool(false) } else if s.eq(b"null") { .Null } else { .Str(copy(s)) }
+        }
+        if section.len() == 0 { out.set(key, move v) }
+        else {
+            let part = out.get(section) ?? .Map([])
+            part.set(key, move v)
+            out.set(section, move part)
+        }
+    }
+    out
+}
+
+fn add_rc(mut to: Value, path: str) -> bool needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    let ok = try {
+        std.sys.Fs.read_into(path, mut text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return false }
+    let t = trim(text.view_of())
+    let v = if t.len > 0 && t[0] == '{' { parse_json(t) ?? .Map([]) } else { parse_ini(t) }
+    merge(mut to, v)
+    true
+}
+
+/// The configuration for a run: rc files, the project's file, then the given one.
+pub fn configuration(given: str) -> Value needs { std.sys.Fs, std.sys.Env } fails { BadConfig } {
+    let out: Value = .Map([])
+    let list: Vec<str> = ["/etc/markdownlint/config", "/etc/markdownlintrc"]
+    if std.sys.Env.var("HOME") is .Some(home) {
+        for x in [".config/markdownlint/config", ".config/markdownlint", ".markdownlint/config", ".markdownlintrc"] { list.push("$home/$x") }
+    }
+    for x in list { let _ = add_rc(mut out, x) }
+    let dir = std.sys.Fs.resolve(".") ?? "/"
+    loop {
+        let file = if dir == "/" { "/.markdownlintrc" } else { "$dir/.markdownlintrc" }
+        if has_word(list, file) || add_rc(mut out, file) || dir == "/" { break }
+        dir = std.path.parent(dir) ?? "/"
+    }
+    for x in [".markdownlint.jsonc", ".markdownlint.json", ".markdownlint.yaml", ".markdownlint.yml"] {
+        if !(std.sys.Fs.exists(x) ?? false) { continue }
+        // A file that can't be read is passed over, as the original does.
+        let v: Option<Value> = try { .Some(read_config(x, 0)?) } catch { BadConfig { .. } => .None }
+        if v is .Some(.Map(m)) {
+            for e in m { out.set(e.key, e.value.clone()) }
+            break
+        }
+    }
+    if given.len() > 0 {
+        let v = read_config(given, 0)?
+        merge(mut out, v)
+    }
+    out
+}
+
+/// The part of a configuration that a JSON pointer names.
+pub fn point(config: Value, pointer: str) -> Value fails { BadConfig } {
+    if pointer.len() == 0 { return config.clone() }
+    if !pointer.starts_with("/") { fail BadConfig { why: "Invalid JSON pointer." } }
+    let v = config.clone()
+    for part in copy(raw(pointer)[1..]).split("/") {
+        let key = part.replace("~1", "/").replace("~0", "~")
+        v = v.get(key) ?? .Null
+    }
+    if v.is_true() { v } else { .Map([]) }
+}

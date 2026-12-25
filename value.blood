@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: MIT
+
+/// Values of the configuration, read the way JavaScript reads them.
+namespace mdlint
+
+/// A value of JSON or YAML.
+pub enum Value {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List(Vec<Value>)
+    Map(Vec<Entry>)
+}
+
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+fn Value.is_true(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => n != 0.0 && n == n
+        .Str(s) => s.len() > 0
+        _ => true
+    }
+}
+
+fn Value.to_text(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(n) => number(n)
+        .Str(s) => s.clone()
+        .List(l) => {
+            let out = ""
+            for i in 0..l.len() {
+                if i > 0 { out.push(",") }
+                out.push(l[i].to_text())
+            }
+            out
+        }
+        .Map(_) => "[object Object]"
+    }
+}
+
+fn Value.to_num(v: Value) -> f64 {
+    match v {
+        .Null => 0.0
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Num(n) => n
+        .Str(s) => {
+            let t = copy(trim(s))
+            if t.len() == 0 { 0.0 } else { std.num.parse_f64(t) ?? 0.0 / 0.0 }
+        }
+        _ => 0.0 / 0.0
+    }
+}
+
+pub fn Value.get(v: Value, key: str) -> Option<Value> {
+    if v is .Map(m) { for e in m { if e.key == key { return .Some(e.value.clone()) } } }
+    .None
+}
+
+/// Sets a key, at its old place if it has one.
+pub fn Value.set(mut v: Value, key: str, move value: Value) {
+    let m: Vec<Entry> = []
+    if v is .Map(old) { m = old.clone() }
+    for i in 0..m.len() {
+        if m[i].key == key {
+            m[i].value = move value
+            v = .Map(move m)
+            return
+        }
+    }
+    m.push(Entry { key: key.clone(), value: move value })
+    v = .Map(move m)
+}
+
+/// The options of one rule.
+struct Opts { map: Value }
+
+fn Opts.has(o: Opts, key: str) -> bool { o.map.get(key).is_some() }
+
+fn Opts.num(o: Opts, key: str, other: f64) -> f64 {
+    if o.map.get(key) is .Some(v) && !(v is .Null) { v.to_num() } else { other }
+}
+
+fn Opts.flag(o: Opts, key: str, other: bool) -> bool {
+    if o.map.get(key) is .Some(v) { v.is_true() } else { other }
+}
+
+/// The text of an option, or the other one if it is missing or empty.
+fn Opts.word(o: Opts, key: str, other: str) -> str {
+    if o.map.get(key) is .Some(v) && v.is_true() { v.to_text() } else { other.clone() }
+}
+
+/// The items of a list as text, or nothing if the option is no list.
+fn Opts.words(o: Opts, key: str) -> Option<Vec<str>> {
+    if o.map.get(key) is .Some(v) && v is .List(l) {
+        let out: Vec<str> = []
+        for x in l { out.push(x.to_text()) }
+        return .Some(out)
+    }
+    .None
+}
+
+fn has_word(list: [str], word: str) -> bool {
+    for x in list { if x == word { return true } }
+    false
+}

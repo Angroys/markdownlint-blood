@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: MIT
+
+/// What markdownlint 0.42.2 reports and fixes for these texts, recorded from the original.
+namespace mdlint
+
+/// Lints a text and compares the messages, then the text after the fixes.
+fn case(text: str, config: str, want: [str], fixed: str) {
+    let c = parse_config(config) ?? .Null
+    let bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(text))
+    let found = lint("t", bytes.clone(), c) ?? []
+    let after = apply_fixes(bytes.view_of(), found)
+    let out = std.bytes.Bytes.new()
+    let _ = print(mut out, "t", move found, false)
+    let all = ""
+    for i in 0..want.len {
+        if i > 0 { all.push("\n") }
+        all.push("t:")
+        all.push(want[i])
+    }
+    assert out.into_str_lossy() == all
+    assert after.into_str_lossy() == fixed
+}
+
+test "heading levels" {
+    case(
+        "# A\n\n### B\n\n## C\n\n#### D\n"
+        "{\"MD041\":false}"
+        [
+            "3 error MD001/heading-increment Heading levels should only increment by one level at a time [Expected: h2; Actual: h3]"
+            "7 error MD001/heading-increment Heading levels should only increment by one level at a time [Expected: h3; Actual: h4]"
+        ]
+        "# A\n\n### B\n\n## C\n\n#### D\n"
+    )
+}
+
+test "heading styles" {
+    case(
+        "# A\n\nB\n===\n\n## C ##\n\n### D\n"
+        "{\"MD003\":{\"style\":\"setext_with_atx\"},\"MD025\":false}"
+        [
+            "1 error MD003/heading-style Heading style [Expected: setext; Actual: atx]"
+            "6 error MD003/heading-style Heading style [Expected: setext; Actual: atx_closed]"
+        ]
+        "# A\n\nB\n===\n\n## C ##\n\n### D\n"
+    )
+}
+
+test "bullets that differ" {
+    case(
+        "* a\n* b\n\ntext\n\n- c\n"
+        "{\"MD041\":false}"
+        [
+            "6:1 error MD004/ul-style Unordered list style [Expected: asterisk; Actual: dash]"
+        ]
+        "* a\n* b\n\ntext\n\n* c\n"
+    )
+}
+
+test "bullets by depth" {
+    case(
+        "- a\n  - b\n    - c\n  + d\n"
+        "{\"MD041\":false,\"MD004\":{\"style\":\"sublist\"}}"
+        [
+            "2:3 error MD004/ul-style Unordered list style [Expected: plus; Actual: dash]"
+        ]
+        "- a\n  + b\n    - c\n  + d\n"
+    )
+}
+
+test "list indentation" {
+    case(
+        "- a\n - b\n\n1. c\n 2. d\n\ntext\n\n * e\n    * f\n"
+        "{\"MD041\":false}"
+        [
+            "2:1 error MD005/list-indent Inconsistent indentation for list items at the same level [Expected: 0; Actual: 1]"
+            "2:1 error MD007/ul-indent Unordered list indentation [Expected: 0; Actual: 1]"
+            "5:1 error MD005/list-indent Inconsistent indentation for list items at the same level [Expected: 0; Actual: 1]"
+            "9:2 error MD004/ul-style Unordered list style [Expected: dash; Actual: asterisk]"
+            "9:1 error MD007/ul-indent Unordered list indentation [Expected: 0; Actual: 1]"
+            "10:5 error MD004/ul-style Unordered list style [Expected: dash; Actual: asterisk]"
+            "10:1 error MD007/ul-indent Unordered list indentation [Expected: 2; Actual: 4]"
+        ]
+        "- a\n- b\n\n1. c\n2. d\n\ntext\n\n- e\n  - f\n"
+    )
+}
+
+test "trailing spaces" {
+    case(
+        "a  \nb \n\n```\nx  \n```\n\nc  \n"
+        "{\"MD041\":false,\"MD009\":{\"strict\":true}}"
+        [
+            "2:2 error MD009/no-trailing-spaces Trailing spaces [Expected: 0 or 2; Actual: 1]"
+            "4 error MD040/fenced-code-language Fenced code blocks should have a language specified [Context: \"```\"]"
+            "8:2 error MD009/no-trailing-spaces Trailing spaces [Expected: 0 or 2; Actual: 2]"
+        ]
+        "a  \nb\n\n```\nx  \n```\n\nc\n"
+    )
+}
+
+test "tabs" {
+    case(
+        "a\tb\t\tc\n\n    \td\n\n`x\ty`\n"
+        "{\"MD041\":false,\"MD010\":{\"spaces_per_tab\":4}}"
+        [
+            "1:2 error MD010/no-hard-tabs Hard tabs [Column: 2]"
+            "1:4 error MD010/no-hard-tabs Hard tabs [Column: 4]"
+            "3:5 error MD010/no-hard-tabs Hard tabs [Column: 5]"
+            "5:3 error MD010/no-hard-tabs Hard tabs [Column: 3]"
+        ]
+        "a    b        c\n\n        d\n\n`x    y`\n"
+    )
+}
+
+test "reversed links" {
+    case(
+        "(text)[https://a.b] and `(x)[y]`\n"
+        "{\"MD041\":false}"
+        [
+            "1:1 error MD011/no-reversed-links Reversed link syntax [(text)[https://a.b]]"
+        ]
+        "[text](https://a.b) and `(x)[y]`\n"
+    )
+}
+
+test "blank lines" {
+    case(
+        "a\n\n\n\nb\n\n```\n\n\n\n```\n"
+        "{\"MD041\":false}"
+        [
+            "3 error MD012/no-multiple-blanks Multiple consecutive blank lines [Expected: 1; Actual: 2]"
+            "4 error MD012/no-multiple-blanks Multiple consecutive blank lines [Expected: 1; Actual: 3]"
+            "7 error MD040/fenced-code-language Fenced code blocks should have a language specified [Context: \"```\"]"
+        ]
+        "a\n\nb\n\n```\n\n\n\n```\n"
+    )
+}
+
+test "long lines" {
+    case(
+        "# A heading that is long\n\none two three four five six seven\n\nhttps://example.com/a/very/long/address\n\n[link](https://example.com/very/long)\n"
+        "{\"MD041\":false,\"MD013\":{\"line_length\":20,\"stern\":true}}"
+        [
+            "1:21 error MD013/line-length Line length [Expected: 20; Actual: 24]"
+            "3:21 error MD013/line-length Line length [Expected: 20; Actual: 33]"
+            "5:1 error MD034/no-bare-urls Bare URL used [Context: \"https://example.com/a/very/lon...\"]"
+            "7:2 error MD059/descriptive-link-text Link text should be descriptive [Context: \"[link]\"]"
+        ]
+        "# A heading that is long\n\none two three four five six seven\n\n<https://example.com/a/very/long/address>\n\n[link](https://example.com/very/long)\n"
+    )
+}
+
+test "dollar signs" {
+    case(
+        "```sh\n$$ ls\n$$ cat a\n```\n\n```sh\n$$ ls\na\n```\n"
+        "{\"MD041\":false}"
+        [
+            "2:1 error MD014/commands-show-output Dollar signs used before commands without showing output [Context: \"$$ ls\"]"
+            "3:1 error MD014/commands-show-output Dollar signs used before commands without showing output [Context: \"$$ cat a\"]"
+        ]
+        "```sh\nls\ncat a\n```\n\n```sh\n$$ ls\na\n```\n"
+    )
+}
+
+test "hash marks without spaces" {
+    case(
+        "#A\n\n##B##\n\n## C##\n\n##D \\##\n"
+        "{\"MD041\":false}"
+        [
+            "1:1 error MD018/no-missing-space-atx No space after hash on atx style heading [Context: \"#A\"]"
+            "3:1 error MD020/no-missing-space-closed-atx No space inside hashes on closed atx style heading [Context: \"##B##\"]"
+            "5:4 error MD020/no-missing-space-closed-atx No space inside hashes on closed atx style heading [Context: \"## C##\"]"
+            "7:1 error MD020/no-missing-space-closed-atx No space inside hashes on closed atx style heading [Context: \"##D \\##\"]"
+        ]
+        "# A\n\n## B ##\n\n## C ##\n\n## D \\# #\n"
+    )
+}
+
+test "hash marks with spaces" {
+    case(
+        "#  A\n\n##  B  ##\n"
+        "{\"MD041\":false,\"MD003\":false}"
+        [
+            "1:3 error MD019/no-multiple-space-atx Multiple spaces after hash on atx style heading [Context: \"#  A\"]"
+            "3:4 error MD021/no-multiple-space-closed-atx Multiple spaces inside hashes on closed atx style heading [Context: \"##  B  ##\"]"
+            "3:7 error MD021/no-multiple-space-closed-atx Multiple spaces inside hashes on closed atx style heading [Context: \"##  B  ##\"]"
+        ]
+        "# A\n\n## B ##\n"
+    )
+}
+
+test "headings without blank lines" {
+    case(
+        "# A\ntext\n## B\n> ## C\n> d\n"
+        "{}"
+        [
+            "1 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: \"# A\"]"
+            "3 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Above] [Context: \"## B\"]"
+            "3 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: \"## B\"]"
+            "4 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Above] [Context: \"> ## C\"]"
+            "4 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: \"> ## C\"]"
+        ]
+        "# A\n\ntext\n\n## B\n>\n> ## C\n>\n> d\n"
+    )
+}
+
+test "indented headings" {
+    case(
+        "# A\n\n  ## B\n\n> ## C\n"
+        "{}"
+        [
+            "3:1 error MD023/heading-start-left Headings must start at the beginning of the line [Context: \"  ## B\"]"
+        ]
+        "# A\n\n## B\n\n> ## C\n"
+    )
+}
+
+test "headings with the same text" {
+    case(
+        "# A\n\n## B\n\n### C\n\n## D\n\n### C\n\n## B\n"
+        "{\"MD024\":{\"siblings_only\":true}}"
+        [
+            "11 error MD024/no-duplicate-heading Multiple headings with the same content [Context: \"B\"]"
+        ]
+        "# A\n\n## B\n\n### C\n\n## D\n\n### C\n\n## B\n"
+    )
+}
+
+test "two titles" {
+    case(
+        "# A\n\n# B\n"
+        "{}"
+        [
+            "3 error MD025/single-title/single-h1 Multiple top-level headings in the same document [Context: \"B\"]"
+        ]
+        "# A\n\n# B\n"
+    )
+}
+
+test "a title in the front matter" {
+    case(
+        "---\ntitle: x\n---\n\n# A\n"
+        "{}"
+        [
+            "5 error MD025/single-title/single-h1 Multiple top-level headings in the same document [Context: \"A\"]"
+        ]
+        "---\ntitle: x\n---\n\n# A\n"
+    )
+}
+
+test "punctuation in headings" {
+    case(
+        "# A.\n\n## B: &amp;\n\n## C！\n\n## D :tada:\n"
+        "{\"MD025\":false,\"MD001\":false}"
+        [
+            "1:4 error MD026/no-trailing-punctuation Trailing punctuation in heading [Punctuation: '.']"
+            "5:5 error MD026/no-trailing-punctuation Trailing punctuation in heading [Punctuation: '！']"
+        ]
+        "# A\n\n## B: &amp;\n\n## C\n\n## D :tada:\n"
+    )
+}
+
+test "quotes" {
+    case(
+        ">  a\n>   b\n\n> c\n"
+        "{\"MD041\":false}"
+        [
+            "1:3 error MD027/no-multiple-space-blockquote Multiple spaces after blockquote symbol [Context: \">  a\"]"
+            "2:3 error MD027/no-multiple-space-blockquote Multiple spaces after blockquote symbol [Context: \">   b\"]"
+            "3 error MD028/no-blanks-blockquote Blank line inside blockquote"
+        ]
+        "> a\n> b\n\n> c\n"
+    )
+}
+
+test "ordered lists" {
+    case(
+        "1. a\n3. b\n\ntext\n\n0. a\n0. b\n1. c\n\ntext\n\n1. a\n1. b\n"
+        "{\"MD041\":false}"
+        [
+            "2:1 error MD029/ol-prefix Ordered list item prefix [Expected: 2; Actual: 3; Style: 1/2/3]"
+            "7:1 error MD029/ol-prefix Ordered list item prefix [Expected: 1; Actual: 0; Style: 1/2/3]"
+            "8:1 error MD029/ol-prefix Ordered list item prefix [Expected: 2; Actual: 1; Style: 1/2/3]"
+        ]
+        "1. a\n2. b\n\ntext\n\n0. a\n1. b\n2. c\n\ntext\n\n1. a\n1. b\n"
+    )
+}
+
+test "spaces after list marks" {
+    case(
+        "*  a\n\n   b\n\n* c\n\n1.  d\n"
+        "{\"MD041\":false,\"MD030\":{\"ul_multi\":3}}"
+        [
+            "1:1 error MD030/list-marker-space Spaces after list markers [Expected: 3; Actual: 2]"
+            "5:1 error MD030/list-marker-space Spaces after list markers [Expected: 3; Actual: 1]"
+            "7:1 error MD030/list-marker-space Spaces after list markers [Expected: 1; Actual: 2]"
+        ]
+        "*   a\n\n   b\n\n*   c\n\n1. d\n"
+    )
+}
+
+test "fences without blank lines" {
+    case(
+        "a\n```js\nx\n```\nb\n\n> c\n> ```js\n> y\n> ```\n"
+        "{\"MD041\":false}"
+        [
+            "2 error MD031/blanks-around-fences Fenced code blocks should be surrounded by blank lines [Context: \"```js\"]"
+            "4 error MD031/blanks-around-fences Fenced code blocks should be surrounded by blank lines [Context: \"```\"]"
+            "8 error MD031/blanks-around-fences Fenced code blocks should be surrounded by blank lines [Context: \"> ```js\"]"
+        ]
+        "a\n\n```js\nx\n```\n\nb\n\n> c\n>\n> ```js\n> y\n> ```\n"
+    )
+}
+
+test "lists without blank lines" {
+    case(
+        "a\n- b\n- c\n# D\n"
+        "{\"MD041\":false}"
+        [
+            "2 error MD032/blanks-around-lists Lists should be surrounded by blank lines [Context: \"- b\"]"
+            "3 error MD032/blanks-around-lists Lists should be surrounded by blank lines [Context: \"- c\"]"
+            "4 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Above] [Context: \"# D\"]"
+        ]
+        "a\n\n- b\n- c\n\n# D\n"
+    )
+}
+
+test "HTML" {
+    case(
+        "a<br>b <b>c</b>\n\n<div>\n<i>x</i>\n</div>\n"
+        "{\"MD041\":false,\"MD033\":{\"allowed_elements\":[\"br\"]}}"
+        [
+            "1:8 error MD033/no-inline-html Inline HTML [Element: b]"
+            "3:1 error MD033/no-inline-html Inline HTML [Element: div]"
+            "4:1 error MD033/no-inline-html Inline HTML [Element: i]"
+        ]
+        "a<br>b <b>c</b>\n\n<div>\n<i>x</i>\n</div>\n"
+    )
+}
+
+test "bare addresses" {
+    case(
+        "See https://example.com or me@example.com, `https://a.b`, <a>https://c.d</a>.\n"
+        "{\"MD041\":false}"
+        [
+            "1:59 error MD033/no-inline-html Inline HTML [Element: a]"
+            "1:5 error MD034/no-bare-urls Bare URL used [Context: \"https://example.com\"]"
+            "1:28 error MD034/no-bare-urls Bare URL used [Context: \"me@example.com\"]"
+        ]
+        "See <https://example.com> or <me@example.com>, `https://a.b`, <a>https://c.d</a>.\n"
+    )
+}
+
+test "lines across" {
+    case(
+        "---\n\n***\n\n- - -\n"
+        "{\"MD041\":false}"
+        [
+            "3 error MD035/hr-style Horizontal rule style [Expected: ---; Actual: ***]"
+            "5 error MD035/hr-style Horizontal rule style [Expected: ---; Actual: - - -]"
+        ]
+        "---\n\n***\n\n- - -\n"
+    )
+}
+
+test "emphasis as a heading" {
+    case(
+        "**A**\n\ntext\n\n_B._\n\n*C*\n"
+        "{\"MD041\":false}"
+        [
+            "1 error MD036/no-emphasis-as-heading Emphasis used instead of a heading [Context: \"A\"]"
+            "7 error MD036/no-emphasis-as-heading Emphasis used instead of a heading [Context: \"C\"]"
+            "7:1 error MD049/emphasis-style Emphasis style [Expected: underscore; Actual: asterisk]"
+            "7:3 error MD049/emphasis-style Emphasis style [Expected: underscore; Actual: asterisk]"
+        ]
+        "**A**\n\ntext\n\n_B._\n\n_C_\n"
+    )
+}
+
+test "spaces in emphasis" {
+    case(
+        "a ** b ** c and * d* and __ e__\n"
+        "{\"MD041\":false}"
+        [
+            "1:28 error MD037/no-space-in-emphasis Spaces inside emphasis markers [Context: \"__ e\"]"
+            "1:18 error MD037/no-space-in-emphasis Spaces inside emphasis markers [Context: \"* d\"]"
+            "1:5 error MD037/no-space-in-emphasis Spaces inside emphasis markers [Context: \"** b\"]"
+            "1:7 error MD037/no-space-in-emphasis Spaces inside emphasis markers [Context: \"b **\"]"
+        ]
+        "a **b** c and *d* and __e__\n"
+    )
+}
+
+test "spaces in code" {
+    case(
+        "` a`, `b `, `  c  `, `` `d` ``, ` `\n"
+        "{\"MD041\":false}"
+        [
+            "1:14 error MD038/no-space-in-code Spaces inside code span elements [Context: \"`  c  `\"]"
+            "1:17 error MD038/no-space-in-code Spaces inside code span elements [Context: \"`  c  `\"]"
+            "1:2 error MD038/no-space-in-code Spaces inside code span elements [Context: \"` a`\"]"
+            "1:9 error MD038/no-space-in-code Spaces inside code span elements [Context: \"`b `\"]"
+        ]
+        "`a`, `b`, `c`, `` `d` ``, ` `\n"
+    )
+}
+
+test "spaces in links" {
+    case(
+        "[ a](b) [c ](d) [ e ](f)\n"
+        "{\"MD041\":false}"
+        [
+            "1:2 error MD039/no-space-in-links Spaces inside link text [Context: \"[ a]\"]"
+            "1:18 error MD039/no-space-in-links Spaces inside link text [Context: \"[ e ]\"]"
+            "1:20 error MD039/no-space-in-links Spaces inside link text [Context: \"[ e ]\"]"
+            "1:11 error MD039/no-space-in-links Spaces inside link text [Context: \"[c ]\"]"
+        ]
+        "[a](b) [c](d) [e](f)\n"
+    )
+}
+
+test "code without a language" {
+    case(
+        "```\na\n```\n\n```sh\nb\n```\n\n```js x\nc\n```\n"
+        "{\"MD041\":false,\"MD040\":{\"allowed_languages\":[\"js\"],\"language_only\":true}}"
+        [
+            "1 error MD040/fenced-code-language Fenced code blocks should have a language specified [Context: \"```\"]"
+            "5 error MD040/fenced-code-language Fenced code blocks should have a language specified [\"sh\" is not allowed]"
+            "9 error MD040/fenced-code-language Fenced code blocks should have a language specified [Info string contains more than language: \"```js x\"]"
+        ]
+        "```\na\n```\n\n```sh\nb\n```\n\n```js x\nc\n```\n"
+    )
+}
+
+test "a first line that is no title" {
+    case(
+        "text\n"
+        "{}"
+        [
+            "1 error MD041/first-line-heading/first-line-h1 First line in a file should be a top-level heading [Context: \"text\"]"
+        ]
+        "text\n"
+    )
+}
+
+test "empty links" {
+    case(
+        "[a]() [b](#) [c](<>) [d][e]\n\n[e]: #\n"
+        "{\"MD041\":false}"
+        [
+            "1:1 error MD042/no-empty-links No empty links [Context: \"[a]()\"]"
+            "1:7 error MD042/no-empty-links No empty links [Context: \"[b](#)\"]"
+            "1:14 error MD042/no-empty-links No empty links [Context: \"[c](<>)\"]"
+            "1:22 error MD042/no-empty-links No empty links [Context: \"[d][e]\"]"
+        ]
+        "[a]() [b](#) [c](<>) [d][e]\n\n[e]: #\n"
+    )
+}
+
+test "required headings" {
+    case(
+        "# About\n\n## B\n\n## C\n"
+        "{\"MD043\":{\"headings\":[\"# %^A\",\"*\",\"## End\"]}}"
+        [
+            "1 error MD043/required-headings Required heading structure [Expected: # %^A; Actual: # About]"
+        ]
+        "# About\n\n## B\n\n## C\n"
+    )
+}
+
+test "names" {
+    case(
+        "javascript, Javascript_ and github, https://github.com, `github`\n"
+        "{\"MD041\":false,\"MD044\":{\"names\":[\"JavaScript\",\"GitHub\"],\"code_blocks\":false}}"
+        [
+            "1:37 error MD034/no-bare-urls Bare URL used [Context: \"https://github.com\"]"
+            "1:29 error MD044/proper-names Proper names should have the correct capitalization [Expected: GitHub; Actual: github]"
+            "1:1 error MD044/proper-names Proper names should have the correct capitalization [Expected: JavaScript; Actual: javascript]"
+            "1:13 error MD044/proper-names Proper names should have the correct capitalization [Expected: JavaScript; Actual: Javascript]"
+        ]
+        "JavaScript, JavaScript_ and GitHub, <https://github.com>, `github`\n"
+    )
+}
+
+test "images without text" {
+    case(
+        "![](a.png) ![b](c.png) <img src=\"d\"> <img alt=\"\" src=\"e\">\n"
+        "{\"MD041\":false,\"MD033\":false}"
+        [
+            "1:1 error MD045/no-alt-text Images should have alternate text (alt text)"
+            "1:24 error MD045/no-alt-text Images should have alternate text (alt text)"
+        ]
+        "![](a.png) ![b](c.png) <img src=\"d\"> <img alt=\"\" src=\"e\">\n"
+    )
+}
+
+test "code block styles" {
+    case(
+        "```js\na\n```\n\n    b\n"
+        "{\"MD041\":false}"
+        [
+            "5 error MD046/code-block-style Code block style [Expected: fenced; Actual: indented]"
+        ]
+        "```js\na\n```\n\n    b\n"
+    )
+}
+
+test "no line ending at the end" {
+    case(
+        "# A\n\nb"
+        "{}"
+        [
+            "3:1 error MD047/single-trailing-newline Files should end with a single newline character"
+        ]
+        "# A\n\nb\n"
+    )
+}
+
+test "fence styles" {
+    case(
+        "```js\na\n```\n\n~~~js\nb\n~~~\n"
+        "{\"MD041\":false}"
+        [
+            "5 error MD048/code-fence-style Code fence style [Expected: backtick; Actual: tilde]"
+        ]
+        "```js\na\n```\n\n~~~js\nb\n~~~\n"
+    )
+}
+
+test "emphasis styles" {
+    case(
+        "*a* _b_ **c** __d__ x*e*y\n"
+        "{\"MD041\":false}"
+        [
+            "1:5 error MD049/emphasis-style Emphasis style [Expected: asterisk; Actual: underscore]"
+            "1:7 error MD049/emphasis-style Emphasis style [Expected: asterisk; Actual: underscore]"
+            "1:15 error MD050/strong-style Strong style [Expected: asterisk; Actual: underscore]"
+            "1:18 error MD050/strong-style Strong style [Expected: asterisk; Actual: underscore]"
+        ]
+        "*a* *b* **c** **d** x*e*y\n"
+    )
+}
+
+test "fragments" {
+    case(
+        "# A b\n\n[a](#a-b) [b](#A-b) [c](#c) [d](#L10) [e](#café)\n\n## Café\n"
+        "{}"
+        [
+            "3:21 error MD051/link-fragments Link fragments should be valid [Context: \"[c](#c)\"]"
+            "3:11 error MD051/link-fragments Link fragments should be valid [Expected: #a-b; Actual: #A-b] [Context: \"[b](#A-b)\"]"
+        ]
+        "# A b\n\n[a](#a-b) [b](#a-b) [c](#c) [d](#L10) [e](#café)\n\n## Café\n"
+    )
+}
+
+test "labels" {
+    case(
+        "[a][b] [c][d]\n\n[d]: e\n[f]: g\n[D]: h\n"
+        "{\"MD041\":false}"
+        [
+            "1:1 error MD052/reference-links-images Reference links and images should use a label that is defined [Missing link or image reference definition: \"b\"] [Context: \"[a][b]\"]"
+            "4:1 error MD053/link-image-reference-definitions Link and image reference definitions should be needed [Unused link or image reference definition: \"f\"] [Context: \"[f]: g\"]"
+            "5:1 error MD053/link-image-reference-definitions Link and image reference definitions should be needed [Duplicate link or image reference definition: \"d\"] [Context: \"[D]: h\"]"
+        ]
+        "[a][b] [c][d]\n\n[d]: e\n"
+    )
+}
+
+test "link styles" {
+    case(
+        "[a](https://b.c) [d]\n\n[d]: e\n"
+        "{\"MD041\":false,\"MD054\":{\"inline\":false,\"shortcut\":false}}"
+        [
+            "1:1 error MD054/link-image-style Link and image style [Context: \"[a](https://b.c)\"]"
+            "1:18 error MD054/link-image-style Link and image style [Context: \"[d]\"]"
+        ]
+        "<https://b.c> [d]\n\n[d]: e\n"
+    )
+}
+
+test "pipes of tables" {
+    case(
+        "| a | b |\n| - | - |\n| c | d\n\ntext\n\na | b\n- | -\n| c | d |\n"
+        "{\"MD041\":false}"
+        [
+            "3:7 error MD055/table-pipe-style Table pipe style [Expected: leading_and_trailing; Actual: leading_only; Missing trailing pipe]"
+            "8 error MD032/blanks-around-lists Lists should be surrounded by blank lines [Context: \"- | -\"]"
+        ]
+        "| a | b |\n| - | - |\n| c | d\n\ntext\n\na | b\n\n- | -\n| c | d |\n"
+    )
+}
+
+test "cells of tables" {
+    case(
+        "| a | b |\n| - | - |\n| c |\n| d | e | f |\n"
+        "{\"MD041\":false}"
+        [
+            "3:5 error MD056/table-column-count Table column count [Expected: 2; Actual: 1; Too few cells, row will be missing data]"
+            "4:9 error MD056/table-column-count Table column count [Expected: 2; Actual: 3; Too many cells, extra data will be missing]"
+        ]
+        "| a | b |\n| - | - |\n| c |\n| d | e | f |\n"
+    )
+}
+
+test "tables without blank lines" {
+    case(
+        "# T\n| a |\n| - |\n| 中 |\n\nb\n"
+        "{\"MD041\":false}"
+        [
+            "1 error MD022/blanks-around-headings Headings should be surrounded by blank lines [Expected: 1; Actual: 0; Below] [Context: \"# T\"]"
+            "2 error MD058/blanks-around-tables Tables should be surrounded by blank lines [Context: \"| a |\"]"
+        ]
+        "# T\n\n| a |\n| - |\n| 中 |\n\nb\n"
+    )
+}
+
+test "text of links" {
+    case(
+        "[here](a) [click  here](b) [Here!](c) [this page](d)\n"
+        "{\"MD041\":false}"
+        [
+            "1:12 error MD059/descriptive-link-text Link text should be descriptive [Context: \"[click  here]\"]"
+            "1:29 error MD059/descriptive-link-text Link text should be descriptive [Context: \"[Here!]\"]"
+            "1:2 error MD059/descriptive-link-text Link text should be descriptive [Context: \"[here]\"]"
+        ]
+        "[here](a) [click  here](b) [Here!](c) [this page](d)\n"
+    )
+}
+
+test "widths in tables" {
+    case(
+        "| 中文 | b |\n| ---- | - |\n| a | b |\n| abcd | b |\n"
+        "{\"MD041\":false,\"MD060\":{\"style\":\"aligned\"}}"
+        [
+            "3:5 error MD060/table-column-style Table column style [Table pipe does not align with header for style \"aligned\"]"
+            "3:9 error MD060/table-column-style Table column style [Table pipe does not align with header for style \"aligned\"]"
+        ]
+        "| 中文 | b |\n| ---- | - |\n| a | b |\n| abcd | b |\n"
+    )
+}
+
+test "tight tables" {
+    case(
+        "|a | b|\n|---|  - |\n"
+        "{\"MD041\":false,\"MD060\":{\"style\":\"compact\"}}"
+        [
+            "1:7 error MD060/table-column-style Table column style [Table pipe is missing space to the left for style \"compact\"]"
+            "1:1 error MD060/table-column-style Table column style [Table pipe is missing space to the right for style \"compact\"]"
+            "2:5 error MD060/table-column-style Table column style [Table pipe has extra space to the right for style \"compact\"]"
+            "2:5 error MD060/table-column-style Table column style [Table pipe is missing space to the left for style \"compact\"]"
+            "2:1 error MD060/table-column-style Table column style [Table pipe is missing space to the right for style \"compact\"]"
+        ]
+        "| a | b |\n| --- | - |\n"
+    )
+}
+
+test "switching rules in lines" {
+    case(
+        "a\tb <!-- markdownlint-disable-line MD010 -->\n\n<!-- markdownlint-disable-next-line no-hard-tabs -->\na\tb\n\n<!-- markdownlint-capture -->\n<!-- markdownlint-disable -->\na\tb\n<!-- markdownlint-restore -->\na\tb\n"
+        "{\"MD041\":false}"
+        [
+            "10:2 error MD010/no-hard-tabs Hard tabs [Column: 2]"
+        ]
+        "a\tb <!-- markdownlint-disable-line MD010 -->\n\n<!-- markdownlint-disable-next-line no-hard-tabs -->\na\tb\n\n<!-- markdownlint-capture -->\n<!-- markdownlint-disable -->\na\tb\n<!-- markdownlint-restore -->\na b\n"
+    )
+}
+
+test "switching rules in files" {
+    case(
+        "a\tb\n<!-- markdownlint-disable-file whitespace -->\n<!-- markdownlint-configure-file { \"MD041\": false } -->\n"
+        "{}"
+        []
+        "a\tb\n<!-- markdownlint-disable-file whitespace -->\n<!-- markdownlint-configure-file { \"MD041\": false } -->\n"
+    )
+}
+
+test "line endings and a byte order mark" {
+    case(
+        "\u{feff}# A \r\n\r\n\r\nb\tc\r\n"
+        "{}"
+        [
+            "1:4 error MD009/no-trailing-spaces Trailing spaces [Expected: 0 or 2; Actual: 1]"
+            "3 error MD012/no-multiple-blanks Multiple consecutive blank lines [Expected: 1; Actual: 2]"
+            "4:2 error MD010/no-hard-tabs Hard tabs [Column: 2]"
+        ]
+        "\u{feff}#  \r\n\r\nb c\r\n"
+    )
+}
+
+test "warnings" {
+    case(
+        "a\tb"
+        "{\"default\":\"warning\",\"MD010\":{\"severity\":\"error\"}}"
+        [
+            "1:2 error MD010/no-hard-tabs Hard tabs [Column: 2]"
+            "1 warning MD041/first-line-heading/first-line-h1 First line in a file should be a top-level heading [Context: \"a\tb\"]"
+            "1:3 warning MD047/single-trailing-newline Files should end with a single newline character"
+        ]
+        "a b\n"
+    )
+}

@@ -1,0 +1,1264 @@
+// SPDX-License-Identifier: MIT
+// The rules follow micromark and its GFM, math and directive extensions, Copyright (c) Titus Wormer.
+
+/// Splits a document into blocks, line by line.
+namespace mdlint
+
+/// A place in a line. A tab counts as spaces up to the next multiple of four; `rest` are the
+/// spaces of a tab that are still to be used.
+@derive(Copy)
+pub struct Cur {
+    pub pos: u64
+    pub col: u64 = 1
+    pub rest: u64 = 0
+}
+
+/// A line as its containers leave it.
+@derive(Copy)
+struct Line {
+    cur: Cur
+    /// Where its text ends, before the line ending.
+    end: u64
+    eol: bool
+    /// The tokens before `cur`, in `leads`.
+    lead0: u64
+    lead1: u64
+    lazy: bool = false
+}
+
+/// A token of a container at the start of a line, kept until its place is known.
+@derive(Copy)
+pub struct Lead {
+    pub kind: Kind
+    pub inner: bool
+    pub start: u32
+    pub end: u32
+}
+
+/// A piece of text on one line, with the container tokens before it.
+@derive(Copy)
+pub struct Seg {
+    pub start: u32
+    /// Past the line ending, except in the last piece.
+    pub end: u32
+    pub lead0: u32
+    pub lead1: u32
+    /// Spaces of a split tab come first.
+    pub rest: bool
+}
+
+@derive(Copy, Eq)
+enum Holder { Quote, List, Note }
+
+@derive(Copy)
+struct Held {
+    holder: Holder
+    ordered: bool = false
+    marker: u8 = 0
+    size: u64 = 0
+    first_blank: bool = false
+    more_blank: bool = false
+}
+
+/// The leaf that is open.
+@derive(Copy, Eq)
+enum State { Idle, Text, Fence, Html, Math, Code, Directive }
+
+/// What a line starts with.
+@derive(Copy, Eq)
+enum Start { Nothing, Heading, Rule, Underline, Html(u8), Fence, Math, Directive, DirectiveLeaf }
+
+/// What is open in one document. Directives hold documents of their own.
+struct Flow {
+    stack: Vec<Held> = []
+    state: State = State.Idle
+    /// Whether any line has gone to the current leaves.
+    fed: bool = false
+    /// The line ending that waits for its place.
+    eol: u32 = NONE
+    /// The end of the last line's text, and of the line.
+    text_end: u64 = 0
+    line_end: u64 = 0
+    marker: u8 = 0
+    size: u64 = 0
+    indent: u64 = 0
+    segs: Vec<Seg> = []
+    /// The last piece of text may be the header of a table.
+    head: bool = false
+    waiting: Vec<Line> = []
+    table: u32 = NONE
+    table_end: u64 = 0
+    body: bool = false
+    /// The paragraph that ended on the line before.
+    par: u32 = NONE
+    content: u32 = NONE
+    before_par: u32 = NONE
+}
+
+/// Text to be read after all definitions are known.
+@derive(Copy)
+pub struct Job {
+    pub node: u32
+    pub seg0: u32
+    pub seg1: u32
+    pub label: bool
+}
+
+pub struct Parser {
+    pub tree: Tree
+    pub leads: Vec<Lead> = []
+    pub segs: Vec<Seg> = []
+    pub jobs: Vec<Job> = []
+    pub defined: Set<str> = []
+    pub notes: Set<str> = []
+    /// Inside HTML: no indented code and no HTML blocks.
+    pub inner: bool = false
+    f: Flow
+}
+
+pub fn Parser.new(inner: bool) -> Parser {
+    Parser { tree: Tree.new(), inner, f: Flow {} }
+}
+
+@inline
+fn byte(s: [u8], end: u64, c: Cur) -> u8 {
+    if c.rest > 0 { return ' ' }
+    if c.pos < end { s[c.pos] } else { '\n' }
+}
+
+@inline
+fn spaced(s: [u8], end: u64, c: Cur) -> bool {
+    c.rest > 0 || (c.pos < end && (s[c.pos] == ' ' || s[c.pos] == '\t'))
+}
+
+@inline
+fn step(s: [u8], mut c: Cur) {
+    if c.rest > 0 {
+        c.rest -= 1
+        c.col += 1
+        return
+    }
+    if s[c.pos] == '\t' { c.rest = 3 - (c.col - 1) % 4 }
+    c.pos += 1
+    c.col += 1
+}
+
+/// Skips up to `most` spaces and says how many there were.
+fn spaces(s: [u8], end: u64, mut c: Cur, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && spaced(s, end, c) {
+        step(s, mut c)
+        n += 1
+    }
+    n
+}
+
+const ANY: u64 = 0xffff_ffff
+
+fn blank(s: [u8], end: u64, c: Cur) -> bool {
+    let p = c.pos
+    while p < end {
+        if s[p] != ' ' && s[p] != '\t' { return false }
+        p += 1
+    }
+    true
+}
+
+/// Reads the lines of `s[from..to]`.
+pub fn Parser.blocks(mut b: Parser, s: [u8], from: u64, to: u64) {
+    let p = from
+    loop {
+        let e = p
+        while e < to && s[e] != '\n' { e += 1 }
+        let eol = e < to
+        // The empty line after a last line ending counts too: it can close containers.
+        if to == from { break }
+        let l = b.leads.len()
+        b.line(s, Line { cur: Cur { pos: p }, end: e, eol, lead0: l, lead1: l })
+        if !eol { break }
+        p = e + 1
+    }
+    b.finish(s)
+}
+
+/// Ends the document: every leaf and container closes.
+fn Parser.finish(mut b: Parser, s: [u8]) {
+    b.end_flow(s)
+    let at = b.f.line_end
+    b.close_to(0, at)
+}
+
+fn Parser.close_to(mut b: Parser, keep: u64, at: u64) {
+    while b.f.stack.len() > keep {
+        b.f.stack.truncate(b.f.stack.len() - 1)
+        b.tree.close_container(at.to_u32())
+    }
+}
+
+fn Parser.lead(mut b: Parser, kind: Kind, inner: bool, start: u64, end: u64) {
+    b.leads.push(Lead { kind, inner, start: start.to_u32(), end: end.to_u32() })
+}
+
+/// Puts container tokens into the open token.
+pub fn Parser.put(mut b: Parser, from: u64, to: u64) {
+    let holder: u32 = 0
+    for i in from..to {
+        let l = b.leads[i]
+        if l.inner {
+            let cur = b.tree.cur
+            b.tree.cur = holder
+            b.tree.leaf(l.kind, l.start, l.end)
+            b.tree.cur = cur
+        } else { holder = b.tree.leaf(l.kind, l.start, l.end) }
+    }
+    if to == b.leads.len() { b.leads.truncate(from) }
+}
+
+fn Parser.few(b: Parser) -> u64 { if b.inner { ANY } else { 3 } }
+
+/// A container that starts at a place.
+@derive(Copy)
+struct Found {
+    held: Held
+    /// The spaces before it end here.
+    at: Cur
+    spaces: u64
+    /// Ends of the number, the marker and the whole prefix.
+    value: u64 = 0
+    mark: u64 = 0
+    after: Cur
+}
+
+fn is_rule(s: [u8], end: u64, from: u64) -> bool {
+    let m = s[from]
+    let n: u64 = 0
+    for i in from..end {
+        if s[i] == m { n += 1 }
+        else if s[i] != ' ' && s[i] != '\t' { return false }
+    }
+    n >= 3
+}
+
+/// A list item at `at`, for the list `old` if there is one.
+fn Parser.item(b: Parser, s: [u8], end: u64, at: Cur, before: u64, old: Option<Held>, interrupt: bool) -> Option<Found> {
+    if at.rest > 0 || at.pos >= end { return .None }
+    let c = at
+    let ch = s[c.pos]
+    let ordered = ch >= '0' && ch <= '9'
+    if !ordered && ch != '*' && ch != '+' && ch != '-' { return .None }
+    let marker = ch
+    let value = c.pos
+    let codes: u64 = 1
+    if ordered {
+        if interrupt && ch != '1' { return .None }
+        let n: u64 = 0
+        while c.pos < end && s[c.pos] >= '0' && s[c.pos] <= '9' {
+            step(s, mut c)
+            n += 1
+        }
+        if n > 9 || (interrupt && n > 1) || c.pos >= end { return .None }
+        marker = s[c.pos]
+        if marker != '.' && marker != ')' { return .None }
+        value = c.pos
+        codes += n
+    }
+    if old is .Some(o) && (o.ordered != ordered || o.marker != marker) { return .None }
+    if (ch == '*' || ch == '-') && is_rule(s, end, c.pos) { return .None }
+    step(s, mut c)
+    let mark = c.pos
+    let first_blank = blank(s, end, c)
+    if first_blank {
+        if interrupt { return .None }
+        codes += 1
+    } else {
+        let w = c
+        let n = spaces(s, end, mut w, if b.inner { ANY } else { 4 })
+        if n > 0 && !spaced(s, end, w) {
+            c = w
+            codes += n
+        } else {
+            if !spaced(s, end, c) { return .None }
+            step(s, mut c)
+            codes += 1
+        }
+    }
+    let held = Held { holder: .List, ordered, marker, size: before + codes, first_blank }
+    .Some(Found { held, at, spaces: before, value, mark, after: c })
+}
+
+/// The label of `[^label]:` ends here, or 0.
+fn note_label(s: [u8], end: u64, from: u64) -> u64 {
+    if from + 3 >= end || s[from] != '[' || s[from + 1] != '^' { return 0 }
+    let p = from + 2
+    let n: u64 = 0
+    while p < end {
+        let c = s[p]
+        if c == ']' { return if n > 0 && p + 1 < end && s[p + 1] == ':' { p } else { 0 } }
+        if n > 999 || c == '[' || c == ' ' || c == '\t' { return 0 }
+        p += 1
+        n += 1
+        if c == '\\' && p < end && (s[p] == '[' || s[p] == ']' || s[p] == '\\') {
+            p += 1
+            n += 1
+        }
+    }
+    0
+}
+
+fn Parser.find(b: Parser, s: [u8], end: u64, from: Cur, interrupt: bool) -> Option<Found> {
+    let c = from
+    let n = spaces(s, end, mut c, b.few())
+    if c.rest > 0 || c.pos >= end { return .None }
+    let ch = s[c.pos]
+    if ch == '>' { return .Some(Found { held: Held { holder: .Quote }, at: c, spaces: n, after: c }) }
+    if ch == '[' {
+        let e = note_label(s, end, c.pos)
+        if e == 0 { return .None }
+        return .Some(Found { held: Held { holder: .Note }, at: c, spaces: n, value: e, after: c })
+    }
+    b.item(s, end, c, n, .None, interrupt)
+}
+
+/// The prefix of a block quote, as container tokens.
+fn Parser.quote_lead(mut b: Parser, s: [u8], end: u64, mut c: Cur) {
+    let from = c.pos
+    let at = b.leads.len()
+    b.lead(.BlockQuotePrefix, false, from, from)
+    step(s, mut c)
+    b.lead(.BlockQuoteMarker, true, from, c.pos)
+    if spaced(s, end, c) {
+        let w = c.pos
+        step(s, mut c)
+        b.lead(.BlockQuotePrefixWhitespace, true, w, c.pos)
+    }
+    b.leads[at].end = c.pos.to_u32()
+}
+
+fn Parser.item_lead(mut b: Parser, f: Found) {
+    b.lead(.ListItemPrefix, false, f.at.pos, f.after.pos)
+    if f.held.ordered { b.lead(.ListItemValue, true, f.at.pos, f.value) }
+    b.lead(.ListItemMarker, true, f.value, f.mark)
+    if !f.held.first_blank { b.lead(.ListItemPrefixWhitespace, true, f.mark, f.after.pos) }
+}
+
+/// Opens a container and puts its prefix into it.
+fn Parser.enter(mut b: Parser, s: [u8], end: u64, f: Found, from: Cur) -> Cur {
+    if f.spaces > 0 { b.tree.leaf(.LinePrefix, from.pos.to_u32(), f.at.pos.to_u32()) }
+    let start = f.at.pos.to_u32()
+    let c = f.after
+    let l = b.leads.len()
+    match f.held.holder {
+        .Quote => {
+            b.tree.open(.BlockQuote, start)
+            b.quote_lead(s, end, mut c)
+            b.put(l, b.leads.len())
+        }
+        .List => {
+            b.tree.open(if f.held.ordered { .ListOrdered } else { .ListUnordered }, start)
+            b.item_lead(f)
+            b.put(l, b.leads.len())
+        }
+        .Note => {
+            let e = f.value.to_u32()
+            b.tree.open(.GfmFootnoteDefinition, start)
+            b.tree.open(.GfmFootnoteDefinitionLabel, start)
+            b.tree.leaf(.GfmFootnoteDefinitionLabelMarker, start, start + 1)
+            b.tree.leaf(.GfmFootnoteDefinitionMarker, start + 1, start + 2)
+            b.tree.open(.GfmFootnoteDefinitionLabelString, start + 2)
+            b.string(s, f.at.pos + 2, f.value)
+            b.tree.close(e)
+            b.tree.leaf(.GfmFootnoteDefinitionLabelMarker, e, e + 1)
+            b.tree.close(e + 1)
+            b.tree.leaf(.DefinitionMarker, e + 1, e + 2)
+            b.notes.insert(identifier(s[f.at.pos + 2..f.value]))
+            while c.pos < f.value + 2 { step(s, mut c) }
+            let w = c.pos
+            if spaces(s, end, mut c, ANY) > 0 { b.tree.leaf(.GfmFootnoteDefinitionWhitespace, w.to_u32(), c.pos.to_u32()) }
+        }
+    }
+    b.f.stack.push(f.held)
+    c
+}
+
+@derive(Copy, Eq)
+enum Goes { No, Yes, Again }
+
+/// Whether container `k` goes on in this line. Its tokens go to `leads`.
+fn Parser.goes_on(mut b: Parser, s: [u8], end: u64, mut c: Cur, k: u64) -> Goes {
+    let held = b.f.stack[k]
+    match held.holder {
+        .Quote => {
+            let w = c
+            let n = spaces(s, end, mut w, b.few())
+            if w.rest > 0 || w.pos >= end || s[w.pos] != '>' { return .No }
+            if n > 0 { b.lead(.LinePrefix, false, c.pos, w.pos) }
+            b.quote_lead(s, end, mut w)
+            c = w
+            .Yes
+        }
+        .Note => {
+            if blank(s, end, c) { return .Yes }
+            let w = c
+            if spaces(s, end, mut w, 4) < 4 { return .No }
+            b.lead(.GfmFootnoteDefinitionIndent, false, c.pos, w.pos)
+            c = w
+            .Yes
+        }
+        .List => {
+            let w = c
+            if blank(s, end, c) {
+                b.f.stack[k].more_blank = held.more_blank || held.first_blank
+                if spaces(s, end, mut w, held.size) > 0 { b.lead(.ListItemIndent, false, c.pos, w.pos) }
+                c = w
+                return .Yes
+            }
+            b.f.stack[k].more_blank = false
+            b.f.stack[k].first_blank = false
+            if !held.more_blank && spaced(s, end, c) && spaces(s, end, mut w, held.size) == held.size {
+                b.lead(.ListItemIndent, false, c.pos, w.pos)
+                c = w
+                return .Yes
+            }
+            w = c
+            let n = spaces(s, end, mut w, b.few())
+            if b.item(s, end, w, n, .Some(held), false) is .Some(f) {
+                if n > 0 { b.lead(.LinePrefix, false, c.pos, w.pos) }
+                b.item_lead(f)
+                b.f.stack[k] = f.held
+                c = f.after
+                return .Again
+            }
+            .No
+        }
+    }
+}
+
+fn Parser.line(mut b: Parser, s: [u8], given: Line) {
+    let l = given
+    if l.lead1 != b.leads.len() {
+        let at = b.leads.len()
+        for i in l.lead0..l.lead1 {
+            let lead = b.leads[i]
+            b.leads.push(lead)
+        }
+        l.lead0 = at
+    }
+    let c = l.cur
+    let k: u64 = 0
+    while k < b.f.stack.len() {
+        let goes = b.goes_on(s, l.end, mut c, k)
+        if goes == .No { break }
+        k += 1
+        if goes == .Again {
+            b.end_flow(s)
+            b.close_to(k, b.f.line_end)
+            b.put(l.lead0, b.leads.len())
+            l.lead0 = b.leads.len()
+        }
+    }
+    let interrupt = false
+    let all = k == b.f.stack.len()
+    let check = true
+    if all {
+        if !b.f.fed { check = false }
+        else {
+            match b.f.state {
+                .Fence | .Html | .Math | .Directive => {
+                    l.cur = c
+                    l.lead1 = b.leads.len()
+                    b.feed(s, l, k)
+                    return
+                }
+                .Idle => ()
+                _ => { interrupt = true }
+            }
+        }
+    }
+    if check && b.find(s, l.end, c, interrupt).is_none() {
+        l.cur = c
+        l.lead1 = b.leads.len()
+        l.lazy = !all
+        b.feed(s, l, k)
+        return
+    }
+    if check {
+        b.end_flow(s)
+        b.put(l.lead0, b.leads.len())
+        l.lead0 = b.leads.len()
+        b.close_to(k, c.pos)
+    }
+    while b.find(s, l.end, c, interrupt) is .Some(f) {
+        b.put(l.lead0, b.leads.len())
+        l.lead0 = b.leads.len()
+        c = b.enter(s, l.end, f, c)
+    }
+    l.cur = c
+    l.lead1 = b.leads.len()
+    b.feed(s, l, b.f.stack.len())
+}
+
+fn Parser.flush(mut b: Parser) {
+    if b.f.eol != NONE {
+        b.tree.leaf(.LineEnding, b.f.eol, b.f.eol + 1)
+        b.f.eol = NONE
+    }
+}
+
+fn Parser.hold(mut b: Parser, l: Line) {
+    b.f.eol = if l.eol { l.end.to_u32() } else { NONE }
+}
+
+/// Gives a line to the open leaf.
+fn Parser.feed(mut b: Parser, s: [u8], l: Line, k: u64) {
+    b.f.fed = true
+    let text = b.f.state == .Text
+    if !b.takes(s, l) { b.begin(s, l, k, text) }
+    b.f.text_end = l.end
+    b.f.line_end = if l.eol { l.end + 1 } else { l.end }
+}
+
+/// Whether the open leaf takes the line. If not, the leaf is closed.
+fn Parser.takes(mut b: Parser, s: [u8], l: Line) -> bool {
+    match b.f.state {
+        .Idle => false
+        .Text => {
+            if b.f.head && !l.lazy && b.table_start(s, l) { return true }
+            b.f.head = false
+            if !blank(s, l.end, l.cur) {
+                let c = l.cur
+                let n = spaces(s, l.end, mut c, ANY)
+                let deep = !b.inner && n >= 4
+                if deep || b.what(s, c.pos, l.end, true, l.lazy) == .Nothing {
+                    b.f.segs.push(seg_of(l, l.cur))
+                    b.f.head = !deep
+                    return true
+                }
+            }
+            b.end_text(s)
+            false
+        }
+        .Code => {
+            if !l.lazy {
+                let c = l.cur
+                let n = spaces(s, l.end, mut c, 4)
+                if n == 4 {
+                    let w = std.mem.take(mut b.f.waiting)
+                    for x in w {
+                        b.flush()
+                        b.put(x.lead0, x.lead1)
+                        let e = x.cur
+                        if spaces(s, x.end, mut e, 4) > 0 { b.tree.leaf(.LinePrefix, x.cur.pos.to_u32(), e.pos.to_u32()) }
+                        b.hold(x)
+                    }
+                    b.flush()
+                    b.put(l.lead0, l.lead1)
+                    b.code_line(s, l)
+                    return true
+                }
+                if blank(s, l.end, l.cur) {
+                    b.f.waiting.push(l)
+                    return true
+                }
+            }
+            b.end_code(s)
+            false
+        }
+        .Html => {
+            if l.lazy || (b.f.marker >= 6 && blank(s, l.end, l.cur)) {
+                b.tree.close(b.f.text_end.to_u32())
+                b.f.state = .Idle
+                return false
+            }
+            b.flush()
+            b.put(l.lead0, l.lead1)
+            if spaced(s, l.end, l.cur) || l.cur.pos < l.end { b.tree.leaf(.HtmlFlowData, l.cur.pos.to_u32(), l.end.to_u32()) }
+            if html_ends(s, l.cur.pos, l.end, b.f.marker) {
+                b.tree.close(l.end.to_u32())
+                b.f.state = .Idle
+            }
+            b.hold(l)
+            true
+        }
+        .Fence | .Math => {
+            if l.lazy {
+                b.tree.close(b.f.text_end.to_u32())
+                b.f.state = .Idle
+                return false
+            }
+            b.flush()
+            b.put(l.lead0, l.lead1)
+            let math = b.f.state == .Math
+            if !b.fence_ends(s, l, if math { .MathFlowFence } else { .CodeFencedFence }) {
+                let c = l.cur
+                if spaces(s, l.end, mut c, b.f.indent) > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32()) }
+                if c.rest > 0 || c.pos < l.end {
+                    b.tree.leaf(if math { .MathFlowValue } else { .CodeFlowValue }, c.pos.to_u32(), l.end.to_u32())
+                }
+            }
+            b.hold(l)
+            true
+        }
+        .Directive => b.directive_line(s, l)
+    }
+}
+
+/// Puts the closing fence and closes the block, if this line is one.
+fn Parser.fence_ends(mut b: Parser, s: [u8], l: Line, kind: Kind) -> bool {
+    let c = l.cur
+    let n = spaces(s, l.end, mut c, b.few())
+    if c.rest > 0 { return false }
+    let from = c.pos
+    let p = from
+    while p < l.end && s[p] == b.f.marker { p += 1 }
+    if p - from < b.f.size || p == from || !blank(s, l.end, Cur { pos: p }) { return false }
+    let end = l.end.to_u32()
+    let code = kind == .CodeFencedFence
+    if code { b.tree.open(kind, l.cur.pos.to_u32()) }
+    if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), from.to_u32()) }
+    if code {
+        b.tree.leaf(.CodeFencedFenceSequence, from.to_u32(), p.to_u32())
+        if p < l.end { b.tree.leaf(.Whitespace, p.to_u32(), end) }
+        b.tree.close(end)
+    } else { b.tree.leaf(kind, from.to_u32(), end) }
+    b.tree.close(end)
+    b.f.state = .Idle
+    true
+}
+
+fn seg_of(l: Line, c: Cur) -> Seg {
+    Seg {
+        start: c.pos.to_u32()
+        end: (if l.eol { l.end + 1 } else { l.end }).to_u32()
+        lead0: l.lead0.to_u32()
+        lead1: l.lead1.to_u32()
+        rest: c.rest > 0
+    }
+}
+
+fn Parser.code_line(mut b: Parser, s: [u8], l: Line) {
+    let c = l.cur
+    spaces(s, l.end, mut c, 4)
+    b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32())
+    if c.rest > 0 || c.pos < l.end { b.tree.leaf(.CodeFlowValue, c.pos.to_u32(), l.end.to_u32()) }
+    b.hold(l)
+    b.f.size = l.end
+}
+
+fn Parser.end_code(mut b: Parser, s: [u8]) {
+    b.tree.close(b.f.size.to_u32())
+    b.f.state = .Idle
+    let w = std.mem.take(mut b.f.waiting)
+    for x in w { b.begin(s, x, b.f.stack.len(), false) }
+}
+
+fn Parser.end_table(mut b: Parser) {
+    if b.f.table == NONE { return }
+    let at = b.f.table_end.to_u32()
+    if b.f.body { b.tree.close(at) }
+    b.tree.close(at)
+    b.f.table = NONE
+    b.f.body = false
+}
+
+/// Closes the open leaf, as at the end of the text.
+fn Parser.end_flow(mut b: Parser, s: [u8]) {
+    if !b.f.fed { return }
+    match b.f.state {
+        .Idle => ()
+        .Text => { b.end_text(s) }
+        .Code => { b.end_code(s) }
+        .Html => {
+            if b.f.marker >= 6 { b.tree.close(b.f.text_end.to_u32()) }
+            else {
+                b.flush()
+                b.tree.close(b.f.line_end.to_u32())
+            }
+        }
+        .Fence | .Math => {
+            b.flush()
+            b.tree.close(b.f.line_end.to_u32())
+        }
+        .Directive => { b.end_directive(s, b.f.line_end) }
+    }
+    b.f.state = .Idle
+    b.end_table()
+    b.flush()
+    b.f.par = NONE
+    b.f.fed = false
+}
+
+/// Starts a leaf with this line.
+fn Parser.begin(mut b: Parser, s: [u8], l: Line, k: u64, text: bool) {
+    let end = l.end.to_u32()
+    let c = l.cur
+    let n = spaces(s, l.end, mut c, ANY)
+    let empty = c.pos >= l.end
+    let code = !empty && !b.inner && n >= 4
+    let what: Start = if empty || code { .Nothing } else { b.what(s, c.pos, l.end, false, l.lazy) }
+    if b.f.table != NONE {
+        if !l.lazy && !empty && !code && what == .Nothing {
+            b.flush()
+            b.put(l.lead0, l.lead1)
+            if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32()) }
+            if !b.f.body {
+                b.tree.open(.TableBody, c.pos.to_u32())
+                b.f.body = true
+            }
+            b.row(s, .TableRow, .TableData, c.pos, c.pos, l.end)
+            b.f.table_end = l.end
+            b.hold(l)
+            return
+        }
+        b.end_table()
+    }
+    if what == .Underline {
+        b.setext()
+        b.flush()
+        b.put(l.lead0, l.lead1)
+        if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32()) }
+        b.tree.leaf(.SetextHeadingLine, c.pos.to_u32(), end)
+        b.tree.close(end)
+        b.f.par = NONE
+        b.hold(l)
+        return
+    }
+    b.f.par = NONE
+    b.flush()
+    // micromark leaves a tag that breaks off a paragraph inside the paragraph's containers.
+    let stays = text && l.eol && what is .Html(7)
+    if l.lazy && !stays { b.close_to(k, b.f.line_end) }
+    b.put(l.lead0, l.lead1)
+    if empty {
+        if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), end) }
+        if l.eol { b.tree.leaf(.LineEndingBlank, end, end + 1) }
+        return
+    }
+    if code {
+        b.tree.open(.CodeIndented, l.cur.pos.to_u32())
+        b.f.state = .Code
+        b.code_line(s, l)
+        // Code that broke out of a container is one line long.
+        if l.lazy {
+            b.tree.close(end)
+            b.f.state = .Idle
+        }
+        return
+    }
+    if what is .Html(kind) {
+        b.tree.open(.HtmlFlow, l.cur.pos.to_u32())
+        b.tree.leaf(.HtmlFlowData, l.cur.pos.to_u32(), end)
+        b.f.marker = kind
+        let skip: u64 = match kind { 2 => 2, 3 => 1, 4 => 3, 5 => 9, _ => 0 }
+        if html_ends(s, c.pos + skip, l.end, kind) { b.tree.close(end) } else { b.f.state = .Html }
+        b.hold(l)
+        return
+    }
+    if n > 0 { b.tree.leaf(.LinePrefix, l.cur.pos.to_u32(), c.pos.to_u32()) }
+    match what {
+        .Nothing => {
+            b.f.segs.clear()
+            let at = b.leads.len()
+            b.f.segs.push(seg_of(Line { lead0: at, lead1: at, ..l }, c))
+            b.f.state = .Text
+            b.f.head = true
+            return
+        }
+        .Heading => { b.heading(s, c.pos, l.end) }
+        .Rule => { b.tree.leaf(.ThematicBreak, c.pos.to_u32(), end) }
+        .Fence => {
+            b.f.marker = s[c.pos]
+            b.f.indent = n
+            b.open_fence(s, c.pos, l.end)
+            b.f.state = .Fence
+        }
+        .Math => {
+            b.f.marker = '$'
+            b.f.indent = n
+            b.f.size = run(s, c.pos, l.end)
+            b.tree.open(.MathFlow, c.pos.to_u32())
+            b.tree.leaf(.MathFlowFence, c.pos.to_u32(), end)
+            b.f.state = .Math
+        }
+        .Directive => {
+            b.f.indent = n
+            b.f.size = run(s, c.pos, l.end)
+            b.tree.open(.DirectiveContainer, c.pos.to_u32())
+            b.tree.open(.DirectiveContainerFence, c.pos.to_u32())
+            b.directive_label(s, c.pos, l.end)
+            b.tree.close(end)
+            b.f.waiting.clear()
+            b.f.body = false
+            b.f.state = .Directive
+        }
+        .DirectiveLeaf => {
+            b.tree.open(.DirectiveLeaf, c.pos.to_u32())
+            b.directive_label(s, c.pos, l.end)
+            b.tree.close(end)
+        }
+        _ => ()
+    }
+    b.hold(l)
+}
+
+/// How often the byte at `p` repeats.
+fn run(s: [u8], p: u64, end: u64) -> u64 {
+    let e = p
+    while e < end && s[e] == s[p] { e += 1 }
+    e - p
+}
+
+fn Parser.heading(mut b: Parser, s: [u8], from: u64, end: u64) {
+    let p = from + run(s, from, end)
+    b.tree.open(.AtxHeading, from.to_u32())
+    b.tree.leaf(.AtxHeadingSequence, from.to_u32(), p.to_u32())
+    let a = p
+    while a < end && is_sp(s[a]) { a += 1 }
+    let z = end
+    while z > a && is_sp(s[z - 1]) { z -= 1 }
+    if a > p { b.tree.leaf(.Whitespace, p.to_u32(), a.to_u32()) }
+    if a < z {
+        // A closing sequence stands alone or after a space.
+        let q = z
+        while q > a && s[q - 1] == '#' { q -= 1 }
+        if q < z && (q == a || is_sp(s[q - 1])) {
+            let t = q
+            while t > a && is_sp(s[t - 1]) { t -= 1 }
+            b.text_node(.AtxHeadingText, a, t)
+            if q > t { b.tree.leaf(.Whitespace, t.to_u32(), q.to_u32()) }
+            b.tree.leaf(.AtxHeadingSequence, q.to_u32(), z.to_u32())
+        } else { b.text_node(.AtxHeadingText, a, z) }
+        if z < end { b.tree.leaf(.Whitespace, z.to_u32(), end.to_u32()) }
+    }
+    b.tree.close(end.to_u32())
+}
+
+/// Adds a token whose text is read later.
+fn Parser.text_node(mut b: Parser, kind: Kind, a: u64, z: u64) {
+    if a >= z { return }
+    let id = b.tree.leaf(kind, a.to_u32(), z.to_u32())
+    b.job(id, a, z, false)
+}
+
+fn Parser.job(mut b: Parser, node: u32, a: u64, z: u64, label: bool) {
+    let at = b.segs.len().to_u32()
+    b.segs.push(Seg { start: a.to_u32(), end: z.to_u32(), lead0: 0, lead1: 0, rest: false })
+    b.jobs.push(Job { node, seg0: at, seg1: at + 1, label })
+}
+
+@inline
+fn is_sp(c: u8) -> bool { c == ' ' || c == '\t' }
+
+fn Parser.open_fence(mut b: Parser, s: [u8], from: u64, end: u64) {
+    b.f.size = run(s, from, end)
+    let p = from + b.f.size
+    b.tree.open(.CodeFenced, from.to_u32())
+    b.tree.open(.CodeFencedFence, from.to_u32())
+    b.tree.leaf(.CodeFencedFenceSequence, from.to_u32(), p.to_u32())
+    for i in 0..2 {
+        let a = p
+        while a < end && is_sp(s[a]) { a += 1 }
+        if a > p { b.tree.leaf(.Whitespace, p.to_u32(), a.to_u32()) }
+        if a >= end { break }
+        let z = end
+        if i == 0 {
+            z = a
+            while z < end && !is_sp(s[z]) { z += 1 }
+        }
+        b.tree.open(if i == 0 { .CodeFencedFenceInfo } else { .CodeFencedFenceMeta }, a.to_u32())
+        b.string(s, a, z)
+        b.tree.close(z.to_u32())
+        p = z
+        if p >= end { break }
+    }
+    b.tree.close(end.to_u32())
+}
+
+/// Turns the paragraph that just ended into a heading and opens it again.
+fn Parser.setext(mut b: Parser) {
+    let c = b.f.content.to_u64()
+    let p = b.f.par
+    b.tree.nodes[p.to_u64()].kind = .SetextHeadingText
+    if b.f.before_par == NONE {
+        b.tree.nodes[c].kind = .SetextHeading
+        b.tree.cur = b.f.content
+        return
+    }
+    let d = b.f.before_par.to_u64()
+    let at = b.tree.nodes[d].next
+    b.tree.nodes[d].next = NONE
+    b.tree.nodes[c].last = b.f.before_par
+    b.tree.nodes[c].end = b.tree.nodes[d].end
+    let holder = b.tree.cur
+    while at != p && at != NONE {
+        let next = b.tree.nodes[at.to_u64()].next
+        b.tree.link(holder, at)
+        at = next
+    }
+    let h = b.tree.open(.SetextHeading, b.tree.nodes[c].start)
+    b.tree.link(h, p)
+}
+
+/// Closes a run of text: definitions first, then a paragraph.
+fn Parser.end_text(mut b: Parser, s: [u8]) {
+    let segs = std.mem.take(mut b.f.segs)
+    let last = segs.len() - 1
+    let end = segs[last].end
+    b.f.state = .Idle
+    b.f.head = false
+    b.f.eol = NONE
+    if end > segs[last].start && s[end.to_u64() - 1] == '\n' {
+        end -= 1
+        segs[last].end = end
+        b.f.eol = end
+    }
+    b.f.before_par = NONE
+    b.f.par = NONE
+    b.f.content = b.tree.open(.Content, segs[0].start)
+    let from: u64 = 0
+    let first: u64 = 0
+    let done = false
+    if s[segs[0].start.to_u64()] == '[' {
+        let flat = Flat.new(s, segs)
+        let t = flat.text(s)
+        while from < t.len && t[from] == '[' {
+            let x = Inline {}
+            let e = x.definition(t, from)
+            if e == 0 { break }
+            b.f.before_par = b.tree.nodes.len().to_u32()
+            b.emit(s, x, flat)
+            b.defined.insert(identifier(t[from + 1..x.label_end]))
+            from = e
+            if from >= t.len {
+                done = true
+                break
+            }
+            let y = Inline {}
+            from = y.line_ending(t, from)
+            b.emit(s, y, flat)
+        }
+        if !done && from > 0 {
+            let at = flat.src(from, false)
+            while first < last && segs[first].end <= at { first += 1 }
+            segs[first].start = at
+        }
+    }
+    if !done {
+        b.f.par = b.tree.leaf(.Paragraph, segs[first].start, end)
+        let at = b.segs.len().to_u32()
+        for i in first..segs.len() {
+            let g = segs[i]
+            b.segs.push(g)
+        }
+        b.jobs.push(Job { node: b.f.par, seg0: at, seg1: b.segs.len().to_u32(), label: false })
+    }
+    b.tree.close(end)
+    segs.clear()
+    b.f.segs = segs
+}
+
+/// Cells of a header row, or 0 if it can't be one.
+fn head_size(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from
+    let parts: u64 = 0
+    let size: u64 = 0
+    let seen = false
+    if s[p] != '|' {
+        seen = true
+        parts = 1
+    }
+    while p < end {
+        if is_sp(s[p]) {
+            p += 1
+            continue
+        }
+        parts += 1
+        if seen {
+            seen = false
+            size += 1
+        }
+        if s[p] == '|' {
+            seen = true
+            p += 1
+            continue
+        }
+        p = cell_text(s, p, end)
+    }
+    if parts > 1 { size } else { 0 }
+}
+
+/// The end of a run without spaces and pipes.
+fn cell_text(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from
+    while p < end && s[p] != '|' && !is_sp(s[p]) {
+        p += if s[p] == '\\' && p + 1 < end && (s[p + 1] == '\\' || s[p + 1] == '|') { 2 } else { 1 }
+    }
+    p
+}
+
+/// Cells of a delimiter row, or 0 if it isn't one.
+fn rule_size(s: [u8], from: u64, end: u64) -> u64 {
+    let p = from
+    let size: u64 = 0
+    let seen = false
+    while p < end {
+        if s[p] == '|' {
+            seen = true
+            p += 1
+            while p < end && is_sp(s[p]) { p += 1 }
+            if p >= end { break }
+        }
+        if s[p] != ':' && s[p] != '-' { return 0 }
+        size += 1
+        if s[p] == ':' {
+            seen = true
+            p += 1
+        }
+        let d = p
+        while p < end && s[p] == '-' { p += 1 }
+        if p == d { return 0 }
+        if p < end && s[p] == ':' {
+            seen = true
+            p += 1
+        }
+        while p < end && is_sp(s[p]) { p += 1 }
+        if p < end && s[p] != '|' { return 0 }
+    }
+    if seen { size } else { 0 }
+}
+
+/// Makes a table of the last piece of text and this line, if they are its head.
+fn Parser.table_start(mut b: Parser, s: [u8], l: Line) -> bool {
+    let c = l.cur
+    spaces(s, l.end, mut c, b.few())
+    if c.rest > 0 || c.pos >= l.end { return false }
+    let ch = s[c.pos]
+    if ch != '|' && ch != '-' && ch != ':' { return false }
+    let size = rule_size(s, c.pos, l.end)
+    if size == 0 { return false }
+    let h = b.f.segs[b.f.segs.len() - 1]
+    let p = h.start.to_u64()
+    let end = h.end.to_u64()
+    if s[end - 1] == '\n' { end -= 1 }
+    while p < end && is_sp(s[p]) { p += 1 }
+    if head_size(s, p, end) != size { return false }
+    b.f.segs.truncate(b.f.segs.len() - 1)
+    if b.f.segs.len() > 0 { b.end_text(s) }
+    b.f.state = .Idle
+    b.f.head = false
+    b.f.par = NONE
+    b.flush()
+    b.put(h.lead0.to_u64(), h.lead1.to_u64())
+    if p > h.start.to_u64() || h.rest { b.tree.leaf(.LinePrefix, h.start, p.to_u32()) }
+    b.f.table = b.tree.open(.Table, p.to_u32())
+    b.f.body = false
+    b.tree.open(.TableHead, p.to_u32())
+    b.row(s, .TableRow, .TableHeader, p, p, end)
+    b.tree.leaf(.LineEnding, end.to_u32(), end.to_u32() + 1)
+    b.put(l.lead0, l.lead1)
+    b.row(s, .TableDelimiterRow, .TableDelimiter, l.cur.pos, c.pos, l.end)
+    b.tree.close(l.end.to_u32())
+    b.f.table_end = l.end
+    b.hold(l)
+    true
+}
+
+/// Puts a row of a table. A cell starts with its pipe; the last pipe belongs to the cell before it.
+fn Parser.row(mut b: Parser, s: [u8], kind: Kind, cell: Kind, from: u64, text: u64, end: u64) {
+    b.tree.open(kind, from.to_u32())
+    b.tree.open(cell, from.to_u32())
+    if text > from { b.tree.leaf(.LinePrefix, from.to_u32(), text.to_u32()) }
+    let waiting = true
+    let p = text
+    while p < end {
+        if is_sp(s[p]) {
+            let a = p
+            while p < end && is_sp(s[p]) { p += 1 }
+            b.tree.leaf(.Whitespace, a.to_u32(), p.to_u32())
+        } else if s[p] == '|' {
+            if waiting { waiting = false }
+            else {
+                let q = p + 1
+                while q < end && is_sp(s[q]) { q += 1 }
+                if q < end {
+                    b.tree.close(p.to_u32())
+                    b.tree.open(cell, p.to_u32())
+                }
+            }
+            b.tree.leaf(.TableCellDivider, p.to_u32(), p.to_u32() + 1)
+            p += 1
+        } else {
+            waiting = false
+            let a = p
+            if kind == .TableDelimiterRow {
+                b.tree.open(.TableContent, a.to_u32())
+                while p < end && (s[p] == ':' || s[p] == '-') {
+                    let q = p + run(s, p, end)
+                    b.tree.leaf(if s[p] == ':' { .TableDelimiterMarker } else { .TableDelimiterFiller }, p.to_u32(), q.to_u32())
+                    p = q
+                }
+                b.tree.close(p.to_u32())
+            } else {
+                let z = p
+                while p < end && s[p] != '|' {
+                    p = cell_text(s, p, end)
+                    z = p
+                    while p < end && is_sp(s[p]) { p += 1 }
+                }
+                p = z
+                b.text_node(.TableContent, a, z)
+            }
+        }
+    }
+    b.tree.close(end.to_u32())
+    b.tree.close(end.to_u32())
+}
+
+/// What stands at `p`, after the spaces of a line.
+fn Parser.what(b: Parser, s: [u8], p: u64, end: u64, interrupt: bool, lazy: bool) -> Start {
+    let c = s[p]
+    match c {
+        '#' => {
+            let n = run(s, p, end)
+            if n <= 6 && (p + n == end || is_sp(s[p + n])) { .Heading } else { .Nothing }
+        }
+        '=' | '-' => {
+            if !lazy && (interrupt || b.f.par != NONE) && blank(s, end, Cur { pos: p + run(s, p, end) }) { return .Underline }
+            if c == '-' && is_rule(s, end, p) { .Rule } else { .Nothing }
+        }
+        '*' | '_' => { if is_rule(s, end, p) { .Rule } else { .Nothing } }
+        '<' => {
+            if b.inner { return .Nothing }
+            let kind = html_start(s, p, end)
+            if kind == 0 || (kind == 7 && interrupt && !lazy) { .Nothing } else { .Html(kind) }
+        }
+        '`' | '~' => {
+            let n = run(s, p, end)
+            if n < 3 { return .Nothing }
+            if c == '`' { for i in p + n..end { if s[i] == '`' { return .Nothing } } }
+            .Fence
+        }
+        '$' => {
+            let n = run(s, p, end)
+            if n < 2 { return .Nothing }
+            for i in p + n..end { if s[i] == '$' { return .Nothing } }
+            .Math
+        }
+        ':' => {
+            let n = run(s, p, end)
+            if n < 2 || !directive_ok(s, p + n, end) { return .Nothing }
+            if n == 2 { .DirectiveLeaf } else { .Directive }
+        }
+        _ => .Nothing
+    }
+}
+
+const BLOCK_TAGS: [str; 62] = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup",
+    "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link",
+    "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+]
+
+const RAW_TAGS: [str; 4] = ["pre", "script", "style", "textarea"]
+
+fn one_of(word: [u8], words: [str]) -> bool {
+    for w in words {
+        if w.len() == word.len {
+            let same = true
+            for i in 0..word.len {
+                if std.text.ascii_lower(word[i]) != w.byte(i) {
+                    same = false
+                    break
+                }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+@inline
+fn is_alpha(c: u8) -> bool { std.text.is_ascii_alpha(c) }
+
+@inline
+fn is_alnum(c: u8) -> bool { std.text.is_ascii_alnum(c) }
+
+/// Which of the seven kinds of HTML block starts here, or 0.
+fn html_start(s: [u8], from: u64, end: u64) -> u8 {
+    let p = from + 1
+    if p >= end { return 0 }
+    if s[p] == '?' { return 3 }
+    if s[p] == '!' {
+        if p + 1 >= end { return 0 }
+        if s[p + 1] == '-' { return if p + 2 < end && s[p + 2] == '-' { 2 } else { 0 } }
+        if s[p + 1] == '[' { return if p + 8 <= end && s[p + 2..p + 8].eq(b"CDATA[") { 5 } else { 0 } }
+        return if is_alpha(s[p + 1]) { 4 } else { 0 }
+    }
+    let closing = s[p] == '/'
+    if closing { p += 1 }
+    if p >= end || !is_alpha(s[p]) { return 0 }
+    let a = p
+    while p < end && (s[p] == '-' || is_alnum(s[p])) { p += 1 }
+    if p < end && s[p] != '/' && s[p] != '>' && !is_sp(s[p]) { return 0 }
+    let slash = p < end && s[p] == '/'
+    let name = s[a..p]
+    if !slash && !closing && one_of(name, RAW_TAGS) { return 1 }
+    if one_of(name, BLOCK_TAGS) {
+        if slash { return if p + 1 < end && s[p + 1] == '>' { 6 } else { 0 } }
+        return 6
+    }
+    if closing { while p < end && is_sp(s[p]) { p += 1 } }
+    else {
+        loop {
+            while p < end && is_sp(s[p]) { p += 1 }
+            if p >= end { return 0 }
+            if s[p] == '/' {
+                p += 1
+                break
+            }
+            if s[p] != ':' && s[p] != '_' && !is_alpha(s[p]) { break }
+            while p < end && (s[p] == '-' || s[p] == '.' || s[p] == ':' || s[p] == '_' || is_alnum(s[p])) { p += 1 }
+            let q = p
+            while q < end && is_sp(s[q]) { q += 1 }
+            if q < end && s[q] == '=' {
+                p = q + 1
+                while p < end && is_sp(s[p]) { p += 1 }
+                if p >= end || s[p] == '<' || s[p] == '=' || s[p] == '>' || s[p] == '`' { return 0 }
+                if s[p] == '"' || s[p] == '\'' {
+                    let m = s[p]
+                    p += 1
+                    while p < end && s[p] != m { p += 1 }
+                    if p >= end { return 0 }
+                    p += 1
+                    if p < end && s[p] != '/' && s[p] != '>' && !is_sp(s[p]) { return 0 }
+                } else {
+                    while p < end && !is_sp(s[p]) && s[p] != '"' && s[p] != '\'' && s[p] != '/' && s[p] != '<' && s[p] != '=' && s[p] != '>' && s[p] != '`' { p += 1 }
+                }
+            }
+        }
+    }
+    if p >= end || s[p] != '>' { return 0 }
+    if blank(s, end, Cur { pos: p + 1 }) { 7 } else { 0 }
+}
+
+/// Whether an HTML block of this kind ends in the line.
+fn html_ends(s: [u8], from: u64, end: u64, kind: u8) -> bool {
+    if kind >= 6 || from >= end { return false }
+    for p in from..end {
+        match kind {
+            1 => {
+                if s[p] == '<' && p + 2 < end && s[p + 1] == '/' {
+                    let e = p + 2
+                    while e < end && is_alpha(s[e]) { e += 1 }
+                    if e < end && s[e] == '>' && one_of(s[p + 2..e], RAW_TAGS) { return true }
+                }
+            }
+            2 => { if s[p] == '-' && p + 2 < end && s[p + 1] == '-' && s[p + 2] == '>' { return true } }
+            3 => { if s[p] == '?' && p + 1 < end && s[p + 1] == '>' { return true } }
+            4 => { if s[p] == '>' { return true } }
+            _ => { if s[p] == ']' && p + 2 < end && s[p + 1] == ']' && s[p + 2] == '>' { return true } }
+        }
+    }
+    false
+}

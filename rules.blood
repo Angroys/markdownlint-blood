@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT
+// The rules follow markdownlint, Copyright (c) David Anson.
+
+/// The rules' names and descriptions.
+namespace mdlint
+
+pub struct Rule {
+    pub id: str
+    pub names: str
+    pub about: str
+    pub tags: str
+}
+
+pub const RULES: [Rule; 53] = [
+    Rule { id: "MD001", names: "heading-increment", about: "Heading levels should only increment by one level at a time", tags: "headings" },
+    Rule { id: "MD003", names: "heading-style", about: "Heading style", tags: "headings" },
+    Rule { id: "MD004", names: "ul-style", about: "Unordered list style", tags: "bullet ul" },
+    Rule { id: "MD005", names: "list-indent", about: "Inconsistent indentation for list items at the same level", tags: "bullet ul indentation" },
+    Rule { id: "MD007", names: "ul-indent", about: "Unordered list indentation", tags: "bullet ul indentation" },
+    Rule { id: "MD009", names: "no-trailing-spaces", about: "Trailing spaces", tags: "whitespace" },
+    Rule { id: "MD010", names: "no-hard-tabs", about: "Hard tabs", tags: "whitespace hard_tab" },
+    Rule { id: "MD011", names: "no-reversed-links", about: "Reversed link syntax", tags: "links" },
+    Rule { id: "MD012", names: "no-multiple-blanks", about: "Multiple consecutive blank lines", tags: "whitespace blank_lines" },
+    Rule { id: "MD013", names: "line-length", about: "Line length", tags: "line_length" },
+    Rule { id: "MD014", names: "commands-show-output", about: "Dollar signs used before commands without showing output", tags: "code" },
+    Rule { id: "MD018", names: "no-missing-space-atx", about: "No space after hash on atx style heading", tags: "headings atx spaces" },
+    Rule { id: "MD019", names: "no-multiple-space-atx", about: "Multiple spaces after hash on atx style heading", tags: "headings atx spaces" },
+    Rule { id: "MD020", names: "no-missing-space-closed-atx", about: "No space inside hashes on closed atx style heading", tags: "headings atx_closed spaces" },
+    Rule { id: "MD021", names: "no-multiple-space-closed-atx", about: "Multiple spaces inside hashes on closed atx style heading", tags: "headings atx_closed spaces" },
+    Rule { id: "MD022", names: "blanks-around-headings", about: "Headings should be surrounded by blank lines", tags: "headings blank_lines" },
+    Rule { id: "MD023", names: "heading-start-left", about: "Headings must start at the beginning of the line", tags: "headings spaces" },
+    Rule { id: "MD024", names: "no-duplicate-heading", about: "Multiple headings with the same content", tags: "headings" },
+    Rule { id: "MD025", names: "single-title single-h1", about: "Multiple top-level headings in the same document", tags: "headings" },
+    Rule { id: "MD026", names: "no-trailing-punctuation", about: "Trailing punctuation in heading", tags: "headings" },
+    Rule { id: "MD027", names: "no-multiple-space-blockquote", about: "Multiple spaces after blockquote symbol", tags: "blockquote whitespace indentation" },
+    Rule { id: "MD028", names: "no-blanks-blockquote", about: "Blank line inside blockquote", tags: "blockquote whitespace" },
+    Rule { id: "MD029", names: "ol-prefix", about: "Ordered list item prefix", tags: "ol" },
+    Rule { id: "MD030", names: "list-marker-space", about: "Spaces after list markers", tags: "ol ul whitespace" },
+    Rule { id: "MD031", names: "blanks-around-fences", about: "Fenced code blocks should be surrounded by blank lines", tags: "code blank_lines" },
+    Rule { id: "MD032", names: "blanks-around-lists", about: "Lists should be surrounded by blank lines", tags: "bullet ul ol blank_lines" },
+    Rule { id: "MD033", names: "no-inline-html", about: "Inline HTML", tags: "html" },
+    Rule { id: "MD034", names: "no-bare-urls", about: "Bare URL used", tags: "links url" },
+    Rule { id: "MD035", names: "hr-style", about: "Horizontal rule style", tags: "hr" },
+    Rule { id: "MD036", names: "no-emphasis-as-heading", about: "Emphasis used instead of a heading", tags: "headings emphasis" },
+    Rule { id: "MD037", names: "no-space-in-emphasis", about: "Spaces inside emphasis markers", tags: "whitespace emphasis" },
+    Rule { id: "MD038", names: "no-space-in-code", about: "Spaces inside code span elements", tags: "whitespace code" },
+    Rule { id: "MD039", names: "no-space-in-links", about: "Spaces inside link text", tags: "whitespace links" },
+    Rule { id: "MD040", names: "fenced-code-language", about: "Fenced code blocks should have a language specified", tags: "code language" },
+    Rule { id: "MD041", names: "first-line-heading first-line-h1", about: "First line in a file should be a top-level heading", tags: "headings" },
+    Rule { id: "MD042", names: "no-empty-links", about: "No empty links", tags: "links" },
+    Rule { id: "MD043", names: "required-headings", about: "Required heading structure", tags: "headings" },
+    Rule { id: "MD044", names: "proper-names", about: "Proper names should have the correct capitalization", tags: "spelling" },
+    Rule { id: "MD045", names: "no-alt-text", about: "Images should have alternate text (alt text)", tags: "accessibility images" },
+    Rule { id: "MD046", names: "code-block-style", about: "Code block style", tags: "code" },
+    Rule { id: "MD047", names: "single-trailing-newline", about: "Files should end with a single newline character", tags: "blank_lines" },
+    Rule { id: "MD048", names: "code-fence-style", about: "Code fence style", tags: "code" },
+    Rule { id: "MD049", names: "emphasis-style", about: "Emphasis style", tags: "emphasis" },
+    Rule { id: "MD050", names: "strong-style", about: "Strong style", tags: "emphasis" },
+    Rule { id: "MD051", names: "link-fragments", about: "Link fragments should be valid", tags: "links" },
+    Rule { id: "MD052", names: "reference-links-images", about: "Reference links and images should use a label that is defined", tags: "images links" },
+    Rule { id: "MD053", names: "link-image-reference-definitions", about: "Link and image reference definitions should be needed", tags: "images links" },
+    Rule { id: "MD054", names: "link-image-style", about: "Link and image style", tags: "images links" },
+    Rule { id: "MD055", names: "table-pipe-style", about: "Table pipe style", tags: "table" },
+    Rule { id: "MD056", names: "table-column-count", about: "Table column count", tags: "table" },
+    Rule { id: "MD058", names: "blanks-around-tables", about: "Tables should be surrounded by blank lines", tags: "table" },
+    Rule { id: "MD059", names: "descriptive-link-text", about: "Link text should be descriptive", tags: "accessibility links" },
+    Rule { id: "MD060", names: "table-column-style", about: "Table column style", tags: "table" }
+]
