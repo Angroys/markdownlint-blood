@@ -1,0 +1,13 @@
+/// Checks Markdown files by markdownlint's rules, fixes what can be fixed and prints the same messages.
+Package {
+    name: "mdlint"
+    version: "0.1.0"
+    entry: "mdlint.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "regex", source: .Blood, caps: [] }
+        Dep { name: "yaml", source: .Blood, caps: [] }
+        Dep { name: "toml", source: .Blood, caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
+    ]
+}

@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+
+/// Prints problems as text or JSON.
+namespace mdlint
+
+/// Adds the problems of a file to the output. Says whether one of them is an error.
+pub fn print(mut out: std.bytes.Bytes, file: str, move found: Vec<Problem>, json: bool) -> bool {
+    let bad = false
+    for p in found { if !p.warning { bad = true } }
+    if json {
+        found.sort_by { a, b => a.line.cmp(b.line).then(compare(RULES[a.rule].about, RULES[b.rule].about)) }
+        for p in found { print_json(mut out, file, p) }
+        return bad
+    }
+    found.sort_by { a, b =>
+        a.line.cmp(b.line).then(a.rule.cmp(b.rule)).then_with(|| compare(more(a), more(b)))
+    }
+    for p in found {
+        if out.len() > 0 { out.push_byte('\n') }
+        let r = RULES[p.rule]
+        out.push_str(file)
+        out.push_str(":${p.line}")
+        if p.column > 0 { out.push_str(":${p.column}") }
+        out.push_str(if p.warning { " warning " } else { " error " })
+        out.push_str(r.id)
+        for x in r.names.split(" ") {
+            out.push_byte('/')
+            out.push_str(x)
+        }
+        out.push_byte(' ')
+        out.push_str(r.about)
+        out.push_str(more(p))
+    }
+    bad
+}
+
+fn more(p: Problem) -> str {
+    let s = ""
+    if p.detail.len() > 0 { s.push(" [${p.detail}]") }
+    if p.context.len() > 0 { s.push(" [Context: \"${p.context}\"]") }
+    s
+}
+
+fn push_json(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for c in raw(s) {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c >= 32 { out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else {
+            out.push_str("\\u00")
+            out.push_byte(LOW_HEX[(c >> 4).to_u64()])
+            out.push_byte(LOW_HEX[(c & 15).to_u64()])
+        }
+    }
+    out.push_byte('"')
+}
+
+const LOW_HEX: [u8; 16] = b"0123456789abcdef"
+
+fn print_json(mut out: std.bytes.Bytes, file: str, p: Problem) {
+    let r = RULES[p.rule]
+    out.push_str(if out.len() > 0 { ",\n  {\n    \"fileName\": " } else { "[\n  {\n    \"fileName\": " })
+    push_json(mut out, file)
+    out.push_str(",\n    \"lineNumber\": ${p.line},\n    \"ruleNames\": [\n      \"${r.id}\"")
+    for x in r.names.split(" ") { out.push_str(",\n      \"$x\"") }
+    out.push_str("\n    ],\n    \"ruleDescription\": ")
+    push_json(mut out, r.about)
+    out.push_str(",\n    \"ruleInformation\": \"https://github.com/DavidAnson/markdownlint/blob/v0.42.2/doc/${std.text.lower(r.id)}.md\",\n    \"errorDetail\": ")
+    if p.detail.len() > 0 { push_json(mut out, p.detail) } else { out.push_str("null") }
+    out.push_str(",\n    \"errorContext\": ")
+    if p.context.len() > 0 { push_json(mut out, p.context) } else { out.push_str("null") }
+    out.push_str(",\n    \"errorRange\": ")
+    if p.column > 0 { out.push_str("[\n      ${p.column},\n      ${p.len}\n    ]") } else { out.push_str("null") }
+    out.push_str(",\n    \"fixInfo\": ")
+    if p.fix is .Some(f) {
+        let first = true
+        if f.line > 0 { field(mut out, mut first, "lineNumber", "${f.line}") }
+        if f.column > 0 { field(mut out, mut first, "editColumn", "${f.column}") }
+        if f.delete is .Some(n) { field(mut out, mut first, "deleteCount", "$n") }
+        if f.insert is .Some(s) {
+            field(mut out, mut first, "insertText", "")
+            push_json(mut out, s)
+        }
+        out.push_str("\n    }")
+    } else { out.push_str("null") }
+    out.push_str(if p.warning { ",\n    \"severity\": \"warning\"\n  }" } else { ",\n    \"severity\": \"error\"\n  }" })
+}
+
+fn field(mut out: std.bytes.Bytes, mut first: bool, name: str, value: str) {
+    out.push_str(if first { "{\n      \"$name\": $value" } else { ",\n      \"$name\": $value" })
+    first = false
+}
+
+/// Whether a setting is there and on.
+pub fn is_on(v: Value, key: str) -> bool { if v.get(key) is .Some(x) { x.is_true() } else { false } }

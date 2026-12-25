@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+
+/// Tests of configuration, patterns, comparisons and fixes.
+namespace mdlint
+
+test "a configuration can be JSON with comments, TOML or YAML" {
+    for text in ["{ // c\n \"MD010\": false, }", "MD010 = false", "MD010: false"] {
+        let v = parse_config(text) ?? .Null
+        assert v.get("MD010") is .Some(x) && !x.is_true()
+    }
+    assert parse_config("{\"a\": [1, 2") is .None
+    assert parse_config("[1]") is .Some(.Map(m)) && m.len() == 0
+}
+
+test "JSON strings keep their escapes" {
+    let v = parse_config("{\"a\": \"x\\n\\u00e9\\ud83d\\ude00\"}") ?? .Null
+    assert v.get("a") is .Some(x) && x.to_text() == "x\né😀"
+}
+
+test "a rule can be named by its number, alias or tag" {
+    let one = rules_named(b"MD010")
+    assert one != 0 && one == rules_named(b"no-hard-tabs") && rules_named(b"WHITESPACE") & one == one
+    assert rules_named(b"nothing") == 0
+}
+
+test "merging keeps options that only one side has" {
+    let a = parse_config("MD013: {line_length: 90, tables: false}") ?? .Null
+    merge(mut a, parse_config("MD013: {line_length: 100}") ?? .Null)
+    let o = Opts { map: a.get("MD013") ?? .Null }
+    assert o.num("line_length", 0.0) == 100.0 && !o.flag("tables", true)
+}
+
+fn fits_glob(pattern: str, path: str, dot: bool) -> bool {
+    for p in braces(pattern) { if fits_path(parts(p), parts(path), dot, false) { return true } }
+    false
+}
+
+test "patterns" {
+    assert fits_glob("**/*.{md,markdown}", "a/b/c.markdown", false)
+    assert fits_glob("**/*.md", "a.md", false)
+    assert !fits_glob("**/*.md", ".a/b.md", false) && fits_glob("**/*.md", ".a/b.md", true)
+    assert fits_glob("a/[b-d]?.md", "a/cx.md", false) && !fits_glob("a/[!b-d]?.md", "a/cx.md", false)
+    assert fits_glob("*a*b", "xaxbxb", false) && !fits_glob("*a*b", "xaxbx", false)
+}
+
+test "ignore files" {
+    let files: Vec<str> = ["a.md", "docs/b.md", "docs/keep.md", "x/y/c.md", "../o.md"]
+    assert ignore(files, "docs/*\n!docs/keep.md\ny/\n# a.md\n", "/w") == ["a.md", "docs/keep.md", "../o.md"]
+}
+
+test "names compare without regard to case first" {
+    assert compare("a.md", "B.md") == .Less && compare("a", "A") == .Less && compare("a-b", "ab") == .Less && compare("README", "readme1") == .Less
+}
+
+test "long text is cut in UTF-16 units" {
+    assert ellipsify(b"0123456789012345678901234567890", false, false) == "012345678901234567890123456789..."
+    assert ellipsify(b"0123456789012345678901234567890", true, true) == "012345678901234...678901234567890"
+    assert units("é😀") == 3
+}
+
+test "front matter ends after its empty lines" {
+    assert front_len(b"---\na\n---\n\nb") == 11 && front_len(b"---\na\nb") == 0 && front_len(b"+++\na\n...\nb") == 10 && front_len(b"---\na\n---x\n") == 0
+}
+
+test "a line ending that a text uses most is kept" { assert ending(b"a\r\nb\r\nc\n") == "\r\n" && ending(b"") == "\n" && ending(b"a\rb") == "\r" }

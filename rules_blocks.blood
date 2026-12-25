@@ -1,0 +1,956 @@
+// SPDX-License-Identifier: MIT
+// The rules follow markdownlint, Copyright (c) David Anson.
+
+/// Rules about headings, lists, quotes and code blocks.
+namespace mdlint
+
+/// What was expected and found, if they differ.
+fn differ(want: str, got: str, more: str) -> str {
+    if more.len() > 0 { "Expected: $want; Actual: $got; $more" } else { "Expected: $want; Actual: $got" }
+}
+
+/// Whether the front matter has a title.
+fn has_title(d: Doc, o: Opts) -> bool fails { Invalid } {
+    let own = ""
+    if o.map.get("front_matter_title") is .Some(v) {
+        if !v.is_true() { return false }
+        own = v.to_text()
+    }
+    for l in d.front {
+        if own.len() > 0 {
+            if matches(own, l, true)? { return true }
+            continue
+        }
+        let t = trim_start(l)
+        if t.len > 0 && t[0] == '"' { t = t[1..] }
+        if t.len < 5 || !std.text.eq_ignore_ascii_case(copy(t[..5]), "title") { continue }
+        t = t[5..]
+        if t.len > 0 && t[0] == '"' { t = t[1..] }
+        t = trim_start(t)
+        if t.len > 0 && (t[0] == ':' || t[0] == '=') { return true }
+    }
+    false
+}
+
+/// Whether a pattern from the configuration matches.
+fn matches(pattern: str, text: str, any_case: bool) -> bool fails { Invalid } {
+    let full = if any_case { "(?i)$pattern" } else { pattern.clone() }
+    let m = try { regex.Matcher.compile(full, regex.CompileOptions {})? } catch {
+        regex.Refused { why, .. } => { fail Invalid { text: "Invalid regular expression: /$pattern/: $why" } }
+    }
+    regex.is_match(m, text)
+}
+
+fn md001(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let last: u64 = if has_title(d, o)? { 1 } else { 99 }
+    for h in d.heads {
+        let n = d.level(h)
+        if n > last + 1 { r.add(d, d.at(h), differ("h${last + 1}", "h$n", ""), "", 0, 0, .None)? }
+        last = n
+    }
+}
+
+/// The line on which a token starts.
+fn Doc.at(d: Doc, i: u32) -> u64 { d.toks[i.to_u64()].line.to_u64() }
+
+fn Doc.end_at(d: Doc, i: u32) -> u64 { d.toks[i.to_u64()].end_line.to_u64() }
+
+fn md003(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    for h in d.heads {
+        let got = d.style(h)
+        if style == "consistent" { style = got.clone() }
+        let want = style.clone()
+        if style == "setext_with_atx" || style == "setext_with_atx_closed" {
+            want = if d.level(h) <= 2 { "setext" } else if style == "setext_with_atx" { "atx" } else { "atx_closed" }
+        }
+        if got != want { r.add(d, d.at(h), differ(want, got, ""), "", 0, 0, .None)? }
+    }
+}
+
+fn bullet(c: u8) -> str { if c == '-' { "dash" } else if c == '+' { "plus" } else { "asterisk" } }
+
+fn md004(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    let want = if has_word(["asterisk", "consistent", "dash", "plus", "sublist"], style) { style.clone() } else { "dash" }
+    let nested: Vec<str> = []
+    for l in d.lists {
+        if d.kind(l) != .ListUnordered { continue }
+        let deep: u64 = 0
+        if style == "sublist" {
+            let p = l
+            loop {
+                p = d.above(p, [.ListOrdered, .ListUnordered])
+                if p == NONE { break }
+                deep += 1
+            }
+            while nested.len() <= deep { nested.push("") }
+        }
+        for item in d.kids_of(l, .ListItemPrefix) {
+            let m = d.kid(item, .ListItemMarker)
+            let got = bullet(d.text(m)[0])
+            if style == "sublist" {
+                if nested[deep].len() == 0 {
+                    let same = deep > 0 && nested[deep - 1] == got
+                    nested[deep] = if !same { got.clone() } else if got == "dash" { "plus" } else if got == "plus" { "asterisk" } else { "dash" }
+                }
+                want = nested[deep].clone()
+            } else if want == "consistent" { want = got.clone() }
+            if want == got { continue }
+            let c = d.col(m)
+            let put = if want == "dash" { "-" } else if want == "plus" { "+" } else { "*" }
+            r.add(d, d.at(m), differ(want, got, ""), "", c, 1, .Some(Fix { column: c, delete: .Some(1), insert: .Some(put) }))?
+        }
+    }
+}
+
+fn blanks(n: i64) -> str {
+    let s = ""
+    let i: i64 = 0
+    while i < n {
+        s.push(" ")
+        i += 1
+    }
+    s
+}
+
+fn above_zero(n: i64) -> i64 { if n > 0 { n } else { 0 } }
+
+fn md005(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for l in d.lists {
+        let want = d.col(l) - 1
+        let want_end: i64 = 0
+        let by_end = false
+        for item in d.kids_of(l, .ListItemPrefix) {
+            let got = d.col(item) - 1
+            let len = d.end_col(item) - 1
+            if d.kind(l) == .ListUnordered {
+                if want != got { r.add(d, d.at(item), differ("$want", "$got", ""), "", 1, len, .None)? }
+                continue
+            }
+            let mark = trim(d.text(item)).len.to_i64()
+            let end = got + mark
+            if want_end == 0 { want_end = end }
+            if want == got && !by_end { continue }
+            if want_end == end {
+                by_end = true
+                continue
+            }
+            let detail = if by_end { "Expected: ($want_end); Actual: ($end)" } else { differ("$want", "$got", "") }
+            let a = if by_end { want_end - mark } else { want }
+            let b = if by_end { end - mark } else { got }
+            let c = if a < b { a } else { b }
+            r.add(d, d.at(item), detail, "", 1, len, .Some(Fix { column: c + 1, delete: .Some(above_zero(b - a)), insert: .Some(blanks(a - b)) }))?
+        }
+    }
+}
+
+fn md007(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let indent = o.num("indent", 2.0)
+    let first = if o.flag("start_indented", false) { o.num("start_indent", indent) } else { 0.0 }
+    if indent != indent || first != first { return }
+    let quote: u32 = NONE
+    let deep: Map<u32, i64> = []
+    for i in d.pick([.BlockQuotePrefix, .ListItemPrefix, .ListUnordered]) {
+        let k = d.kind(i)
+        if k == .BlockQuotePrefix {
+            quote = i
+            continue
+        }
+        if k == .ListUnordered {
+            let n: i64 = 0
+            let p = i
+            loop {
+                p = d.above(p, [.BlockQuote, .ListOrdered, .ListUnordered])
+                if p == NONE || d.kind(p) == .BlockQuote { break }
+                if d.kind(p) == .ListOrdered {
+                    n = 0 - 1
+                    break
+                }
+                n += 1
+            }
+            if n >= 0 { deep.insert(i, n) }
+            continue
+        }
+        if deep.get_cloned(d.toks[i.to_u64()].parent) is .Some(n) {
+            let base: i64 = if d.above(i, [.GfmFootnoteDefinition]) != NONE { 4 } else { 0 }
+            let want = base + first.to_i64() + n * indent.to_i64()
+            let c = d.col(i)
+            let shift = if quote != NONE && d.end_at(quote) == d.at(i) { d.end_col(quote) - 1 } else { 0 }
+            let got = c - 1 - shift
+            if want != got {
+                r.add(d, d.at(i), differ("$want", "$got", ""), "", 1, d.end_col(i) - 1, .Some(Fix { column: c - got, delete: .Some(above_zero(got - want)), insert: .Some(blanks(want - got)) }))?
+            }
+        }
+    }
+}
+
+fn md009(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let br = o.num("br_spaces", 2.0)
+    let want: i64 = if br >= 2.0 { br.to_i64() } else { 0 }
+    let strict = o.flag("strict", false)
+    let n = d.count() + 2
+    let code = flags(n)
+    if !o.flag("code_blocks", false) {
+        for i in d.pick([.CodeFenced, .CodeIndented]) {
+            let t = d.toks[i.to_u64()]
+            if t.kind == .CodeFenced { mark(mut code, t.line + 1, t.end_line - 1) } else { mark(mut code, t.line, t.end_line) }
+        }
+    }
+    let items = flags(n)
+    if o.flag("list_item_empty_lines", false) {
+        for l in d.lists {
+            mark(mut items, d.toks[l.to_u64()].line, d.toks[l.to_u64()].end_line)
+            let last = true
+            let kids = d.kids(l)
+            let k = kids.len()
+            while k > 0 {
+                k -= 1
+                match d.kind(kids[k]) {
+                    .Content => { last = false }
+                    .ListItemIndent => { if last { items[d.at(kids[k])] = false } }
+                    .ListItemPrefix => { last = true }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let text = flags(n)
+    let inline_code = flags(n)
+    if strict {
+        for i in d.pick([.Paragraph]) { mark(mut text, d.toks[i.to_u64()].line, d.toks[i.to_u64()].end_line - 1) }
+        for i in d.pick([.CodeText]) { mark(mut inline_code, d.toks[i.to_u64()].line, d.toks[i.to_u64()].end_line - 1) }
+    }
+    for i in 1..d.count() + 1 {
+        let l = d.line(i)
+        let e = trim_end(l).len
+        if e == l.len || code[i] || items[i] { continue }
+        let got = units(l[e..]).to_i64()
+        if want == got && !(strict && (!text[i] || inline_code[i])) { continue }
+        let c = units(l[..e]).to_i64() + 1
+        let detail = if want == 0 { "Expected: 0; Actual: $got" } else { "Expected: 0 or $want; Actual: $got" }
+        r.add(d, i, detail, "", c, got, .Some(Fix { column: c, delete: .Some(got) }))?
+    }
+}
+
+fn md010(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let all = o.flag("code_blocks", true)
+    let skip: Vec<str> = []
+    if o.words("ignore_code_languages") is .Some(w) { for x in w { skip.push(std.text.lower(x)) } }
+    let times: f64 = if o.has("spaces_per_tab") { o.num("spaces_per_tab", 0.0) } else { 1.0 }
+    let wide: i64 = if times > 0.0 { times.to_i64() } else { 0 }
+    let has_tab = false
+    for b in d.src.view_of() { if b == '\t' { has_tab = true } }
+    if !has_tab { return }
+    // Lines of code blocks, and places of code in text.
+    let code = flags(d.count() + 2)
+    let spans: Vec<u32> = []
+    if !all || skip.len() > 0 {
+        for i in d.pick([.CodeFenced, .CodeIndented, .CodeText]) {
+            let k = d.kind(i)
+            if k == .CodeFenced {
+                if skip.len() > 0 {
+                    let ok = true
+                    for f in d.kids_of(i, .CodeFencedFence) {
+                        for x in d.kids_of(f, .CodeFencedFenceInfo) {
+                            let name = copy(d.text(x))
+                            if !has_word(skip, std.text.lower(name)) { ok = false }
+                        }
+                    }
+                    if !ok { continue }
+                }
+                mark(mut code, d.toks[i.to_u64()].line + 1, d.toks[i.to_u64()].end_line - 1)
+            } else if !all { spans.push(i) }
+        }
+    }
+    for i in 1..d.count() + 1 {
+        if code[i] { continue }
+        let l = d.line(i)
+        let p: u64 = 0
+        while p < l.len {
+            if l[p] != '\t' {
+                p += 1
+                continue
+            }
+            let n = run(l, p, l.len)
+            let c = units(l[..p]).to_i64() + 1
+            let len = n.to_i64()
+            if !d.touches(spans, i, c, c + len - 1) {
+                r.add(d, i, "Column: $c", "", c, len, .Some(Fix { column: c, delete: .Some(len), insert: .Some(blanks(len * wide)) }))?
+            }
+            p += n
+        }
+    }
+}
+
+/// Whether part of a line lies in one of the tokens. Both ends count.
+fn Doc.touches(d: Doc, toks: [u32], line: u64, from: i64, to: i64) -> bool {
+    for i in toks {
+        let a = d.at(i)
+        let b = d.end_at(i)
+        if b < line { continue }
+        if a > line { break }
+        if (a < line || d.col(i) <= to) && (b > line || d.end_col(i) >= from) { return true }
+    }
+    false
+}
+
+fn md012(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let most = o.num("maximum", 1.0)
+    let n: u64 = 0
+    for i in 1..d.count() + 1 {
+        n = if d.code[i] || trim_start(d.line(i)).len > 0 { 0 } else { n + 1 }
+        if most < n.to_f64() { r.add(d, i, differ(number(most), "$n", ""), "", 0, 0, .Some(Fix { delete: .Some(0 - 1) }))? }
+    }
+}
+
+fn plain_space(c: u8) -> bool { c == ' ' || c == '\t' || c == 12 || c == '\n' || c == '\r' }
+
+fn md013(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let most = o.num("line_length", 80.0)
+    let most_head = o.num("heading_line_length", most)
+    let most_code = o.num("code_block_line_length", most)
+    let strict = o.flag("strict", false)
+    let stern = o.flag("stern", false)
+    let with_code = o.flag("code_blocks", true)
+    let with_tables = o.flag("tables", true)
+    let with_heads = o.flag("headings", true)
+    let n = d.count() + 2
+    let heads = flags(n)
+    for h in d.heads { mark(mut heads, d.toks[h.to_u64()].line, d.toks[h.to_u64()].end_line) }
+    let tables = flags(n)
+    let links = flags(n)
+    let text = flags(n)
+    for i in 1..d.toks.len() {
+        let t = d.toks[i]
+        if t.html { continue }
+        match t.kind {
+            .Table => { mark(mut tables, t.line, t.end_line) }
+            .Autolink | .Image | .Link | .LiteralAutolink => { mark(mut links, t.line, t.end_line) }
+            .Data => { if d.kind(t.parent) == .Paragraph { mark(mut text, t.line, t.end_line) } }
+            _ => ()
+        }
+    }
+    for i in 1..d.count() + 1 {
+        let l = d.line(i)
+        let head = heads[i]
+        let code = d.code[i]
+        let max = if code { most_code } else if head { most_head } else { most }
+        // No line has more units than bytes.
+        if !(max > 0.0) || l.len.to_f64() <= max && l.len.to_f64() + 1.0 <= max { continue }
+        if (code && !with_code) || (tables[i] && !with_tables) || (head && !with_heads) || d.links.lines[i - 1] { continue }
+        let len = units(l)
+        let size = len
+        if !strict && !stern {
+            let e = l.len
+            while e > 0 && !plain_space(l[e - 1]) { e -= 1 }
+            size = units(l[..e]) + 1
+        }
+        if !(size.to_f64() > max) || len.to_f64() == max { continue }
+        if !strict {
+            if links[i] && !text[i] { continue }
+            if stern && !wrappable(l) { continue }
+        }
+        let m = max.to_i64()
+        r.add(d, i, differ(number(max), "$len", ""), "", m + 1, len.to_i64() - m, .None)?
+    }
+}
+
+/// Whether a line has a space where it could be broken.
+fn wrappable(l: [u8]) -> bool {
+    let e = l.len
+    while e > 0 {
+        let q = e - 1
+        while q > 0 && l[q] & 0xc0 == 0x80 { q -= 1 }
+        if space_at(l, q) > 0 { break }
+        e = q
+    }
+    let p: u64 = 0
+    while p < e {
+        let k = if l[p] == '#' || l[p] == '>' { 1 } else { space_at(l, p) }
+        if k == 0 { return true }
+        p += k
+    }
+    false
+}
+
+fn md014(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for b in d.pick([.CodeFenced, .CodeIndented]) {
+        let lines = d.kids_of(b, .CodeFlowValue)
+        let marks: Vec<(u64, u64)> = []
+        for l in lines {
+            let t = d.text(l)
+            let a = t.len - trim_start(t).len
+            if a >= t.len || t[a] != '$' { break }
+            let e = t.len - trim_start(t[a + 1..]).len
+            if e == a + 1 { break }
+            marks.push((a, e))
+        }
+        if marks.len() != lines.len() { continue }
+        for i in 0..lines.len() {
+            let t = d.text(lines[i])
+            let c = d.col(lines[i]) + units(t[..marks[i].0]).to_i64()
+            let n = units(t[marks[i].0..marks[i].1]).to_i64()
+            r.add(d, d.at(lines[i]), "", ellipsify(t, false, false), c, n, .Some(Fix { column: c, delete: .Some(n) }))?
+        }
+    }
+}
+
+fn md018(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for i in 1..d.count() + 1 {
+        let l = d.line(i)
+        if l.len == 0 || l[0] != '#' || d.skip[i] { continue }
+        let n = run(l, 0, l.len)
+        if n >= l.len || l[n] == ' ' || l[n] == '\t' { continue }
+        let t = trim_end(l)
+        if t[t.len - 1] == '#' || starts(l, b"#\xef\xb8\x8f\xe2\x83\xa3") { continue }
+        let c = n.to_i64() + 1
+        r.add(d, i, "", ellipsify(trim(l), false, false), 1, c, .Some(Fix { column: c, insert: .Some(" ") }))?
+    }
+}
+
+fn heading_gap(d: Doc, h: u32, back: bool, mut r: Report) fails { Invalid } {
+    let kids = d.kids(h)
+    let seq: u32 = NONE
+    let gap: u32 = NONE
+    if back {
+        let i = kids.len()
+        while i > 0 && d.kind(kids[i - 1]) != .AtxHeadingSequence { i -= 1 }
+        if i > 1 {
+            seq = kids[i - 1]
+            gap = kids[i - 2]
+        }
+    } else if kids.len() > 1 {
+        seq = kids[0]
+        gap = kids[1]
+    }
+    if seq == NONE || d.kind(gap) != .Whitespace || d.text(gap).len < 2 { return }
+    let c = d.col(gap) + 1
+    let n = d.end_col(gap) - c
+    r.add(d, d.at(h), "", ellipsify(trim(d.text(h)), !back, back), c, n, .Some(Fix { column: c, delete: .Some(n) }))?
+}
+
+fn md019(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for h in d.heads { if d.kind(h) == .AtxHeading && d.style(h) == "atx" { heading_gap(d, h, false, mut r)? } }
+}
+
+fn md021(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for h in d.heads {
+        if d.kind(h) == .AtxHeading && d.style(h) == "atx_closed" {
+            heading_gap(d, h, false, mut r)?
+            heading_gap(d, h, true, mut r)?
+        }
+    }
+}
+
+fn md020(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for i in 1..d.count() + 1 {
+        let l = d.line(i)
+        if l.len == 0 || l[0] != '#' || d.skip[i] { continue }
+        let n = run(l, 0, l.len)
+        let t = trim_end(l)
+        let a = n
+        while a < t.len && is_sp(t[a]) { a += 1 }
+        let h = a
+        while h < t.len && t[h] != '#' { h += 1 }
+        if h == a || h >= t.len || h + run(t, h, t.len) != t.len { continue }
+        // An escaped hash belongs to neither side.
+        let escaped = t[h - 1] == '\\'
+        if escaped && t.len - h < 2 { continue }
+        let right = if escaped { h + 1 } else { h }
+        let z = if escaped { h - 1 } else { h }
+        let e = z
+        while e > a && is_sp(t[e - 1]) { e -= 1 }
+        if e == a || t[e - 1] == '\\' { continue }
+        let left = a == n
+        let tight = z == e || escaped
+        if !left && !tight { continue }
+        let len = units(l)
+        let k = t.len - right
+        let c = if left { 1 } else { units(t).to_i64() - k.to_i64() }
+        let m = if left { n + 1 } else { k + 1 }
+        let one = copy(t[..n])
+        let body = copy(t[a..e])
+        let two = copy(t[right..])
+        let put = if escaped { "$one $body \\# $two" } else { "$one $body $two" }
+        r.add(d, i, "", ellipsify(trim(l), left, tight), c, m.to_i64(), .Some(Fix { column: 1, delete: .Some(len.to_i64()), insert: .Some(put) }))?
+    }
+}
+
+/// How many empty lines a heading of each level needs.
+fn lines_for(o: Opts, key: str) -> [f64; 6] {
+    let out: [f64; 6] = [1.0; 6]
+    if o.map.get(key) is .Some(v) {
+        if v is .List(l) {
+            for i in 0..l.len() { if i < 6 { out[i] = l[i].to_num() } }
+        } else if !(v is .Null) {
+            let n = v.to_num()
+            for i in 0..6 { out[i] = n }
+        }
+    }
+    out
+}
+
+fn md022(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let up = lines_for(o, "lines_above")
+    let down = lines_for(o, "lines_below")
+    let front = o.flag("include_front_matter", false)
+    for h in d.heads {
+        let a = d.at(h)
+        let z = d.end_at(h)
+        let level = d.level(h) - 1
+        let context = copy(trim(d.line(a)))
+        let want = up[level]
+        if want >= 0.0 {
+            let n: u64 = 0
+            while n.to_f64() < want {
+                let blank = true
+                if a >= n + 2 { blank = is_blank(d.line(a - 1 - n)) }
+                else if front && d.front.len() > 0 {
+                    let back = n + 2 - a
+                    if back <= d.front.len() { blank = is_blank(d.front[d.front.len() - back]) }
+                }
+                if !blank { break }
+                n += 1
+            }
+            if n.to_f64() != want {
+                let put = d.quote_lines(a - 1, want.to_u64() - n)
+                r.add(d, a, differ(number(want), "$n", "Above"), context, 0, 0, .Some(Fix { insert: .Some(put) }))?
+            }
+        }
+        want = down[level]
+        if want >= 0.0 {
+            let n: u64 = 0
+            while n.to_f64() < want && is_blank(d.line(z + 1 + n)) { n += 1 }
+            if n.to_f64() != want {
+                let put = d.quote_lines(z + 1, want.to_u64() - n)
+                r.add(d, a, differ(number(want), "$n", "Below"), context, 0, 0, .Some(Fix { line: z + 1, insert: .Some(put) }))?
+            }
+        }
+    }
+}
+
+fn md023(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let all = d.pick([.AtxHeading, .LinePrefix, .SetextHeading])
+    for i in 1..all.len() {
+        let p = all[i - 1]
+        if d.kind(p) != .LinePrefix || d.kind(all[i]) == .LinePrefix || d.at(p) != d.at(all[i]) { continue }
+        let c = d.col(p)
+        let n = d.end_col(p) - c
+        r.add(d, d.at(p), "", ellipsify(d.line(d.at(p)), true, false), c, n, .Some(Fix { column: c, delete: .Some(n) }))?
+    }
+}
+
+fn md024(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let siblings = o.flag("siblings_only", false)
+    let known: Vec<Set<str>> = [[], [], [], [], [], [], []]
+    let last: u64 = 1
+    for h in d.heads {
+        let text = d.heading_text(h)
+        if siblings {
+            let n = d.level(h)
+            while last < n {
+                last += 1
+                known[last] = []
+            }
+            while last > n {
+                known[last] = []
+                last -= 1
+            }
+        }
+        if known[last].contains(text) { r.add(d, d.at(h), "", ellipsify(text, false, false), 0, 0, .None)? } else { known[last].insert(text) }
+    }
+}
+
+/// Whether a token at the top says nothing: line endings, comments and the like.
+fn Doc.silent(d: Doc, i: u32) -> bool {
+    match d.kind(i) {
+        .BlockQuoteMarker | .BlockQuotePrefix | .BlockQuotePrefixWhitespace | .GfmFootnoteDefinitionIndent | .LineEnding
+        | .LineEndingBlank | .LinePrefix | .ListItemIndent | .UndefinedReference | .UndefinedReferenceCollapsed
+        | .UndefinedReferenceFull | .UndefinedReferenceShortcut => true
+        .HtmlFlow => is_comment(d.text(i))
+        _ => false
+    }
+}
+
+fn md025(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let level = o.num("level", 1.0)
+    let heads: Vec<u32> = []
+    for h in d.heads { if d.level(h).to_f64() == level && !d.is_tab(h) { heads.push(h) } }
+    if heads.len() == 0 { return }
+    let title = has_title(d, o)?
+    let top = title
+    if !top {
+        top = true
+        // A heading inside another block has no place among the blocks, which leaves out the last one.
+        let kids = d.kids(0)
+        let end: u64 = if kids.len() > 0 { kids.len() - 1 } else { 0 }
+        for i in 0..kids.len() { if kids[i] == heads[0] { end = i } }
+        for i in 0..end { if !d.silent(kids[i]) { top = false } }
+    }
+    if !top { return }
+    let from: u64 = if title { 0 } else { 1 }
+    for i in from..heads.len() {
+        r.add(d, d.at(heads[i]), "", ellipsify(d.heading_text(heads[i]), false, false), 0, 0, .None)?
+    }
+}
+
+fn md027(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let with_lists = o.flag("list_items", true)
+    for i in d.prefixes {
+        let t = d.toks[i.to_u64()]
+        if t.kind != .LinePrefix || d.kind(t.parent) == .CodeIndented { continue }
+        let before: u32 = NONE
+        let c = t.parent + 1
+        while c < i {
+            before = c
+            c = d.toks[c.to_u64()].next
+        }
+        if before == NONE || d.kind(before) != .BlockQuotePrefix { continue }
+        if !with_lists {
+            if t.next < d.toks[t.parent.to_u64()].next && (d.kind(t.next) == .ListOrdered || d.kind(t.next) == .ListUnordered) { continue }
+            if d.in_list(i) { continue }
+        }
+        let col = d.col(i)
+        let n = (t.end - t.start).to_i64()
+        if n == 0 { r.zero(d, t.line.to_u64())? }
+        r.add(d, t.line.to_u64(), "", ellipsify(d.line(t.line.to_u64()), false, false), col, n, .Some(Fix { column: col, delete: .Some(n) }))?
+    }
+}
+
+/// An empty range is an error, unless the rule is off on the line.
+fn Report.zero(r: Report, d: Doc, line: u64) fails { Invalid } {
+    if r.on[line + d.front.len()] >> r.rule & 1 != 0 { r.wrong("range")? }
+}
+
+fn md028(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for q in d.pick([.BlockQuote]) {
+        let lines: Vec<u64> = []
+        let end = d.toks[d.toks[q.to_u64()].parent.to_u64()].next
+        let i = d.toks[q.to_u64()].next
+        while i < end {
+            match d.kind(i) {
+                .LineEndingBlank => { lines.push(d.at(i)) }
+                .LineEnding | .ListItemIndent | .LinePrefix => ()
+                .BlockQuote => {
+                    for l in lines { r.add(d, l, "", "", 0, 0, .None)? }
+                    break
+                }
+                _ => { break }
+            }
+            i = d.toks[i.to_u64()].next
+        }
+    }
+}
+
+fn md029(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = if o.map.get("style") is .Some(v) { v.to_text() } else { "" }
+    for l in d.lists {
+        if d.kind(l) != .ListOrdered { continue }
+        let items = d.kids_of(l, .ListItemPrefix)
+        if items.len() == 0 { continue }
+        let want: u64 = 1
+        let counts = false
+        let zeros = false
+        let end = d.end_col(items[0])
+        let aligned = true
+        for i in items { if d.end_col(i) != end { aligned = false } }
+        if items.len() > 1 {
+            let a = d.item_number(items[0])
+            if d.item_number(items[1]) != 1 || a == 0 {
+                counts = true
+                if a == 0 { want = 0 }
+            }
+            zeros = d.text(d.kid(items[0], .ListItemValue))[0] == '0'
+        }
+        let kind = if style == "one" || style == "ordered" || style == "zero" { style.clone() } else if counts { "ordered" } else { "one" }
+        if kind == "zero" { want = 0 } else if kind == "one" { want = 1 }
+        let example = if kind == "zero" { "0/0/0" } else if kind == "one" { "1/1/1" } else { "1/2/3" }
+        for i in items {
+            let got = d.item_number(i)
+            if got != want {
+                let v = d.kid(i, .ListItemValue)
+                let n = d.text(v).len
+                let put = "$want"
+                while aligned && put.len() < n { put = if zeros { "0$put" } else { " $put" } }
+                let c = d.col(i)
+                r.add(d, d.at(i), differ("$want", "$got", "Style: $example"), "", c, d.end_col(i) - c, .Some(Fix { column: d.col(v), delete: .Some(n.to_i64()), insert: .Some(put) }))?
+            }
+            if kind == "ordered" { want += 1 }
+        }
+    }
+}
+
+fn Doc.item_number(d: Doc, item: u32) -> u64 {
+    let n: u64 = 0
+    for c in d.text(d.kid(item, .ListItemValue)) { n = n * 10 + (c - '0').to_u64() }
+    n
+}
+
+fn md030(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let ul = [o.num("ul_single", 1.0), o.num("ul_multi", 1.0)]
+    let ol = [o.num("ol_single", 1.0), o.num("ol_multi", 1.0)]
+    for l in d.lists {
+        let items = d.kids_of(l, .ListItemPrefix)
+        let single: u64 = if d.end_at(l) - d.at(l) + 1 == items.len() { 0 } else { 1 }
+        let want = if d.kind(l) == .ListOrdered { ol[single] } else { ul[single] }
+        for i in items {
+            for g in d.kids_of(i, .ListItemPrefixWhitespace) {
+                let c = d.col(g)
+                let got = d.end_col(g) - c
+                if got.to_f64() == want { continue }
+                let a = d.col(i)
+                r.add(d, d.at(g), differ(number(want), "$got", ""), "", a, d.end_col(i) - a, .Some(Fix { column: c, delete: .Some(got), insert: .Some(blanks(want.to_i64())) }))?
+            }
+        }
+    }
+}
+
+fn fence_near(d: Doc, line: u64, top: bool, mut r: Report) fails { Invalid } {
+    let l = d.line(line)
+    let e: u64 = 0
+    while e < l.len && l[e] != '`' && l[e] != '~' { e += 1 }
+    let fix: Option<Fix> = .None
+    if e < l.len {
+        let s = std.bytes.Bytes.new()
+        for c in l[..e] { s.push_byte(if c == '>' { c } else { ' ' }) }
+        let before = copy(trim(s.view_of()))
+        fix = .Some(Fix { line: if top { line } else { line + 1 }, insert: .Some("$before\n") })
+    }
+    r.add(d, line, "", ellipsify(trim(l), false, false), 0, 0, move fix)?
+}
+
+fn md031(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let with_lists = o.flag("list_items", true)
+    for b in d.pick([.CodeFenced]) {
+        if !with_lists && d.in_list(b) { continue }
+        let a = d.at(b)
+        let z = d.end_at(b)
+        if !is_blank(d.line(a - 1)) { fence_near(d, a, true, mut r)? }
+        if !is_blank(d.line(z + 1)) && !is_blank(d.line(z)) { fence_near(d, z, false, mut r)? }
+    }
+}
+
+/// Reports a block without empty lines around it.
+fn block_edges(d: Doc, a: u64, z: u64, mut r: Report) fails { Invalid } {
+    if !is_blank(d.line(a - 1)) {
+        r.add(d, a, "", ellipsify(trim(d.line(a)), false, false), 0, 0, .Some(Fix { insert: .Some(d.quote_lines(a, 1)) }))?
+    }
+    if !is_blank(d.line(z + 1)) {
+        r.add(d, z, "", ellipsify(trim(d.line(z)), false, false), 0, 0, .Some(Fix { line: z + 1, insert: .Some(d.quote_lines(z, 1)) }))?
+    }
+}
+
+fn md032(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let i: u32 = 1
+    while i < d.toks.len().to_u32() {
+        let t = d.toks[i.to_u64()]
+        if t.kind == .HtmlFlow {
+            i = t.next
+            continue
+        }
+        if t.kind != .ListOrdered && t.kind != .ListUnordered {
+            i += 1
+            continue
+        }
+        // The last line with something on it.
+        let end = t.end_line
+        let k = i + 1
+        while k < t.next {
+            if d.is_filler(k) {
+                k = d.toks[k.to_u64()].next
+                continue
+            }
+            end = d.toks[k.to_u64()].end_line
+            k += 1
+        }
+        block_edges(d, t.line.to_u64(), end.to_u64(), mut r)?
+        i = t.next
+    }
+}
+
+fn Doc.is_filler(d: Doc, i: u32) -> bool { d.kind(i) != .HtmlFlow && d.silent(i) }
+
+fn md035(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = copy(trim(o.word("style", "consistent")))
+    for i in d.pick([.ThematicBreak]) {
+        let got = copy(d.text(i))
+        if style == "consistent" { style = got.clone() }
+        if style != got { r.add(d, d.at(i), differ(style, got, ""), "", 0, 0, .None)? }
+    }
+}
+
+fn md040(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let allowed = o.words("allowed_languages") ?? []
+    let only = o.flag("language_only", false)
+    for b in d.pick([.CodeFenced]) {
+        let f = d.kid(b, .CodeFencedFence)
+        let info = d.kid(f, .CodeFencedFenceInfo)
+        let line = d.at(f)
+        if info == NONE { r.add(d, line, "", ellipsify(d.text(f), false, false), 0, 0, .None)? }
+        else {
+            let name = copy(d.text(info))
+            if allowed.len() > 0 && !has_word(allowed, name) { r.add(d, line, "\"$name\" is not allowed", "", 0, 0, .None)? }
+        }
+        if only && d.kid(f, .CodeFencedFenceMeta) != NONE {
+            let text = copy(d.text(f))
+            r.add(d, line, "Info string contains more than language: \"$text\"", "", 0, 0, .None)?
+        }
+    }
+}
+
+fn md041(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let level = o.num("level", 1.0)
+    let preamble = o.flag("allow_preamble", false)
+    if has_title(d, o)? { return }
+    for i in d.kids(0) {
+        if d.silent(i) { continue }
+        let bad = false
+        let last = !preamble
+        match d.kind(i) {
+            .AtxHeading | .SetextHeading => {
+                bad = d.level(i).to_f64() != level
+                last = true
+            }
+            _ => {
+                bad = !preamble
+                if d.kind(i) == .HtmlFlow {
+                    let tags = d.inside(i, .HtmlText)
+                    if tags.len() > 0 {
+                        let name = d.tag(tags[0])
+                        let low = std.text.lower(name.0)
+                        if low.len() == 2 && low.byte(0) == 'h' && low.byte(1) >= '1' && low.byte(1) <= '6' {
+                            let n = (low.byte(1) - '0').to_u64()
+                            bad = n.to_f64() != level
+                            last = true
+                        }
+                    }
+                }
+            }
+        }
+        if bad { r.add(d, d.at(i), "", ellipsify(d.line(d.at(i)), false, false), 0, 0, .None)? }
+        if last { return }
+    }
+}
+
+fn md043(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    if !o.flag("headings", false) { return }
+    let list: Vec<str> = []
+    for x in o.words("headings") ?? [] { list.push(if heading_item(x) { x.clone() } else { "[Invalid syntax]" }) }
+    let exact = o.flag("match_case", false)
+    let i: u64 = 0
+    let loops: i64 = 1000
+    let any = false
+    for h in d.heads {
+        let text = d.heading_text(h)
+        let marks = ""
+        for _ in 0..d.level(h) { marks.push("#") }
+        let got = "$marks $text"
+        let want = next_item(list, mut i, false)
+        if want.starts_with("^") {
+            let here = i
+            let after = next_item(list, mut i, true)
+            if fits(got, after, exact)? { want = after }
+            else {
+                loops -= 1
+                let j = here - 1
+                let found = false
+                while j > 0 {
+                    j -= 1
+                    if list[j] == want {
+                        i = j + 1
+                        want = next_item(list, mut i, false)
+                        found = true
+                        break
+                    }
+                }
+                if !found { want = after }
+            }
+        }
+        if loops < 0 {
+            r.add(d, d.at(h), "Too many loops", "Limit: 1000", 0, 0, .None)?
+            return
+        }
+        if want == "*" {
+            let after = next_item(list, mut i, true)
+            if !fits(got, after, exact)? {
+                any = true
+                i -= 1
+            }
+        } else if want == "+" { any = true }
+        else if want == "?" { continue }
+        else if fits(got, want, exact)? { any = false }
+        else if any { i -= 1 }
+        else {
+            r.add(d, d.at(h), differ(want, got, ""), "", 0, 0, .None)?
+            return
+        }
+    }
+    while i < list.len() {
+        let x = list[i].clone()
+        if x != "*" && !loop_item(x) {
+            r.add(d, d.count(), differ(x, "[End of file]", ""), "", 0, 0, .None)?
+            return
+        }
+        i += 1
+    }
+}
+
+fn loop_item(x: str) -> bool {
+    for i in 0..x.len() { if x.byte(i) != '^' { return false } }
+    x.len() > 0
+}
+
+/// Splits `## Name` into its level and name.
+fn heading_parts(x: [u8]) -> (u64, str) {
+    let n: u64 = 0
+    while n < x.len && (x[n] == '#' || x[n] == '%') { n += 1 }
+    let t = trim_start(x[n..])
+    if n == 0 || n > 6 || t.len == 0 || t.len == x.len - n { return (0, "") }
+    (n, copy(t))
+}
+
+fn heading_item(x: str) -> bool { x == "*" || x == "+" || x == "?" || loop_item(x) || heading_parts(x).0 > 0 }
+
+fn next_item(list: [str], mut i: u64, skip_loops: bool) -> str {
+    loop {
+        let x = if i < list.len { list[i].clone() } else { "[No heading]" }
+        i += 1
+        if !skip_loops || !loop_item(x) { return x }
+    }
+}
+
+fn fits(got: str, want: str, exact: bool) -> bool fails { Invalid } {
+    if want.starts_with("%") {
+        let a = heading_parts(got)
+        let b = heading_parts(want)
+        return a.0 == b.0 && matches(b.1, a.1, !exact)?
+    }
+    if exact { got == want } else { std.text.lower(got) == std.text.lower(want) }
+}
+
+fn md046(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    for b in d.pick([.CodeFenced, .CodeIndented]) {
+        let got = if d.kind(b) == .CodeFenced { "fenced" } else { "indented" }
+        if style == "consistent" { style = got.clone() }
+        if style != got { r.add(d, d.at(b), differ(style, got, ""), "", 0, 0, .None)? }
+    }
+}
+
+fn md047(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let n = d.count()
+    let l = d.line(n)
+    if is_blank(l) { return }
+    let len = units(l).to_i64()
+    r.add(d, n, "", "", len, 1, .Some(Fix { column: len + 1, insert: .Some("\n") }))?
+}
+
+fn md048(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    for b in d.pick([.CodeFenced]) {
+        let got = if d.text(d.kid(b, .CodeFencedFence))[0] == '~' { "tilde" } else { "backtick" }
+        if style == "consistent" { style = got.clone() }
+        if style != got { r.add(d, d.at(b), differ(style, got, ""), "", 0, 0, .None)? }
+    }
+}

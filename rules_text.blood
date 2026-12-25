@@ -1,0 +1,1100 @@
+// SPDX-License-Identifier: MIT
+// The rules follow markdownlint, Copyright (c) David Anson.
+
+/// Rules about what stands inside a line: links, emphasis, code, HTML, names and tables.
+namespace mdlint
+
+/// The range of a token and its change, if it is given.
+fn Doc.span(d: Doc, i: u32) -> (i64, i64) {
+    let c = d.col(i)
+    (c, d.end_col(i) - c)
+}
+
+fn Doc.one_line(d: Doc, i: u32) -> bool { d.toks[i.to_u64()].line == d.toks[i.to_u64()].end_line }
+
+fn swap_text(c: i64, n: i64, put: str) -> Option<Fix> { .Some(Fix { column: c, delete: .Some(n), insert: .Some(put.clone()) }) }
+
+fn cut_text(c: i64, n: i64) -> Option<Fix> { .Some(Fix { column: c, delete: .Some(n) }) }
+
+/// All tokens of a kind, also those in HTML blocks.
+fn Doc.pick_all(d: Doc, kind: Kind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..d.toks.len() { if d.toks[i].kind == kind { out.push(i.to_u32()) } }
+    out
+}
+
+/// The one child of a kind along a path, or `NONE`.
+fn Doc.path(d: Doc, i: u32, kinds: [Kind]) -> u32 {
+    let at = i
+    for k in kinds { at = d.kid(at, k) }
+    at
+}
+
+/// Where a link or an image leads to.
+fn Doc.target(d: Doc, i: u32) -> u32 {
+    let p = d.path(i, [.Resource, .ResourceDestination])
+    let a = d.path(p, [.ResourceDestinationLiteral, .ResourceDestinationString])
+    if a != NONE { a } else { d.path(p, [.ResourceDestinationRaw, .ResourceDestinationString]) }
+}
+
+fn md011(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let spans: Vec<u32> = []
+    let ready = false
+    for i in 1..d.count() + 1 {
+        let l = d.line(i)
+        if d.skip[i] || find(l, b")[", 0).is_none() { continue }
+        let from: u64 = 0
+        let p: u64 = 0
+        while p < l.len {
+            let q = p
+            p += 1
+            if l[q] != '(' || !(q == 0 || (q > from && l[q - 1] != '\\')) { continue }
+            let a = q + 1
+            let e = a
+            while e < l.len && l[e] != '(' && l[e] != ')' { e += 1 }
+            if e == a || e + 2 >= l.len || l[e] != ')' || l[e + 1] != '[' || l[e + 2] == ']' || l[e + 2] == '^' { continue }
+            let b = e + 2
+            let z = b
+            while z < l.len && l[z] != ']' { z += 1 }
+            if z >= l.len { continue }
+            from = z + 1
+            p = z + 1
+            if (p < l.len && l[p] == '(') || l[e - 1] == '\\' || l[z - 1] == '\\' { continue }
+            let c = units(l[..q]).to_i64() + 1
+            let n = units(l[q..z + 1]).to_i64()
+            if !ready {
+                spans = d.pick([.CodeText, .MathText])
+                ready = true
+            }
+            if d.touches(spans, i, c, c + n - 1) { continue }
+            let text = copy(l[a..e])
+            let to = copy(l[b..z])
+            r.add(d, i, copy(l[q..z + 1]), "", c, n, swap_text(c, n, "[$text]($to)"))?
+        }
+    }
+}
+
+const PUNCTUATION_END: str = ".,;:!?。，；：！？"
+
+/// The last character, or 0.
+fn last_char(t: [u8]) -> u32 {
+    if t.len == 0 { return 0 }
+    let p = t.len - 1
+    while p > 0 && t[p] & 0xc0 == 0x80 { p -= 1 }
+    char_at(t, p)
+}
+
+fn char_at(t: [u8], p: u64) -> u32 {
+    let c = t[p].to_u32()
+    let n = width(t[p])
+    if n == 1 || p + n > t.len { return c }
+    let x: u32 = if n == 2 { c & 0x1f } else if n == 3 { c & 0x0f } else { c & 0x07 }
+    for i in 1..n { x = x << 6 | (t[p + i].to_u32() & 0x3f) }
+    x
+}
+
+fn has_char(set: [u8], c: u32) -> bool {
+    let p: u64 = 0
+    while p < set.len {
+        if char_at(set, p) == c { return true }
+        p += width(set[p])
+    }
+    false
+}
+
+/// The text of an option, even an empty one.
+fn Opts.exact(o: Opts, key: str, other: str) -> str {
+    if o.map.get(key) is .Some(v) { v.to_text() } else { other.clone() }
+}
+
+const ENTITY: str = r"&(?:#\d+|#[xX][\da-fA-F]+|[a-zA-Z]{2,31}|blk\d{2}|emsp1[34]|frac\d{2}|sup\d|there4);$"
+const EMOJI: str = r":(?:[abmovx]|[-+]1|100|1234|(?:1st|2nd|3rd)_place_medal|8ball|clock\d{1,4}|e-mail|non-potable_water|o2|t-rex|u5272|u5408|u55b6|u6307|u6708|u6709|u6e80|u7121|u7533|u7981|u7a7a|[a-z]{2,15}2?|[a-z]{1,14}(?:_[a-z\d]{1,16})+):$"
+
+fn md026(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let set = o.exact("punctuation", ".,;:!。，；：！")
+    for h in d.pick([.AtxHeadingText, .SetextHeadingText]) {
+        let t = d.text(h)
+        let e = t.len
+        while e > 0 {
+            let c = last_char(t[..e])
+            if !has_char(set, c) { break }
+            e -= 1
+            while e > 0 && t[e] & 0xc0 == 0x80 { e -= 1 }
+        }
+        if e == t.len { continue }
+        e = trim_end(t[..e]).len
+        let end = t[t.len - 1]
+        if end == ';' && find(t, b"&", 0).is_some() && matches(ENTITY, copy(t), false)? { continue }
+        if end == ':' && find(t, b":", 0) != .Some(t.len - 1) && matches(EMOJI, copy(t), false)? { continue }
+        let n = units(t[e..]).to_i64()
+        let c = d.end_col(h) - n
+        let what = copy(t[e..])
+        r.add(d, d.end_at(h), "Punctuation: '$what'", "", c, n, cut_text(c, n))?
+    }
+}
+
+fn low_words(o: Opts, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in o.words(key) ?? [] { out.push(std.text.lower(x)) }
+    out
+}
+
+fn md033(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let allowed = low_words(o, "allowed_elements")
+    let in_tables = if o.flag("table_allowed_elements", false) { low_words(o, "table_allowed_elements") } else { allowed.clone() }
+    for i in d.pick_all(.HtmlText) {
+        let tag = d.tag(i)
+        if tag.0.len() == 0 || tag.1 { continue }
+        let name = std.text.lower(tag.0)
+        let table = d.above(i, [.Table]) != NONE
+        if has_word(if table { in_tables } else { allowed }, name) { continue }
+        r.add(d, d.at(i), "Element: ${tag.0}", "", d.col(i), units(d.first_line(i)).to_i64(), .None)?
+    }
+}
+
+/// The parts of a token between an opening HTML tag and its closing one.
+fn Doc.tagged(d: Doc, i: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let tags: Vec<(u32, str, bool)> = []
+    for c in d.kids(i) {
+        if d.kind(c) != .HtmlText { continue }
+        let t = d.tag(c)
+        if t.0.len() > 0 { tags.push((c, t.0, t.1)) }
+    }
+    let k: u64 = 0
+    while k < tags.len() {
+        if !tags[k].2 {
+            let n: u64 = 1
+            for j in k + 1..tags.len() {
+                if tags[j].1 != tags[k].1 { continue }
+                if !tags[j].2 {
+                    n += 1
+                    continue
+                }
+                n -= 1
+                if n == 0 {
+                    out.push((tags[k].0, tags[j].0))
+                    k = j
+                    break
+                }
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+fn md034(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let known: Map<u32, Vec<(u32, u32)>> = []
+    let last: u32 = NONE
+    let kids: Vec<u32> = []
+    let at: u64 = 0
+    for i in d.pick([.LiteralAutolink]) {
+        let p = d.toks[i.to_u64()].parent
+        if p != last {
+            last = p
+            kids = d.kids(p)
+            at = 0
+        }
+        while kids[at] != i { at += 1 }
+        if at + 1 < kids.len() {
+            let a = kids[if at == 0 { kids.len() - 1 } else { at - 1 }]
+            let b = kids[at + 1]
+            if d.kind(a) == .Data && d.kind(b) == .Data && ends(d.text(a), b"<") && starts(d.text(b), b">") { continue }
+        }
+        let inside = false
+        while p != 0 && p != NONE {
+            if !known.contains(p) { known.insert(p, d.tagged(p)) }
+            if known.get_view(p) is .Some(v) { for x in v.view_of() { if i > x.0 && i < x.1 { inside = true } } }
+            p = d.toks[p.to_u64()].parent
+        }
+        if inside { continue }
+        let s = d.span(i)
+        let url = copy(d.text(i))
+        r.add(d, d.at(i), "", ellipsify(url, false, false), s.0, s.1, swap_text(s.0, s.1, "<$url>"))?
+    }
+}
+
+fn md036(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let own = o.has("punctuation")
+    let set = o.exact("punctuation", PUNCTUATION_END)
+    for p in d.pick_all(.Paragraph) {
+        let c = d.toks[p.to_u64()].parent
+        if d.kind(c) != .Content { continue }
+        let up = d.toks[c.to_u64()].parent
+        if up != 0 && !(d.kind(up) == .HtmlFlow && d.toks[up.to_u64()].parent == 0) { continue }
+        let n: u64 = 0
+        let one: u32 = NONE
+        for k in d.kids(p) {
+            let kind = d.kind(k)
+            if kind == .HtmlText || (kind == .Data && trim(d.text(k)).len == 0) { continue }
+            n += 1
+            one = k
+        }
+        if n != 1 { continue }
+        let t = if d.kind(one) == .Emphasis { d.kid(one, .EmphasisText) } else if d.kind(one) == .Strong { d.kid(one, .StrongText) } else { NONE }
+        if t == NONE { continue }
+        let kids = d.kids(t)
+        if kids.len() != 1 || d.kind(kids[0]) != .Data { continue }
+        let text = d.text(t)
+        if own { if set.len() > 0 && matches("[$set]$$", copy(text), false)? { continue } }
+        else if has_char(set, last_char(text)) { continue }
+        r.add(d, d.at(t), "", ellipsify(text, false, false), 0, 0, .None)?
+    }
+}
+
+struct Pair {
+    parent: u32
+    mark: u64
+    tok: u32
+}
+
+/// One UTF-16 unit of a character. Half a pair prints as a replacement character.
+fn one_unit(t: [u8]) -> str { if t.len == 4 { "\u{fffd}" } else { copy(t) } }
+
+fn md037(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let all: Vec<Pair> = []
+    for i in 1..d.toks.len() {
+        let t = d.toks[i]
+        if t.kind != .Data || t.html || t.end - t.start > 3 || t.end == t.start { continue }
+        let s = d.text(i.to_u32())
+        if (s[0] != '*' && s[0] != '_') || run(s, 0, s.len) != s.len { continue }
+        all.push(Pair { parent: t.parent, mark: if s[0] == '_' { s.len } else { s.len + 3 }, tok: i.to_u32() })
+    }
+    all.sort_by { a, b => a.parent.cmp(b.parent).then(a.mark.cmp(b.mark)) }
+    let k: u64 = 0
+    while k + 1 < all.len() {
+        if all[k].parent != all[k + 1].parent || all[k].mark != all[k + 1].mark {
+            k += 1
+            continue
+        }
+        let a = all[k].tok
+        let b = all[k + 1].tok
+        k += 2
+        let mark = copy(d.text(a))
+        let l = d.line(d.at(a))
+        let c = d.end_col(a)
+        let t = l[d.place(d.toks[a.to_u64()].end_line, d.toks[a.to_u64()].end)..]
+        let e = t.len - trim_start(t).len
+        if e > 0 && e < t.len {
+            let n = units(t[..e]).to_i64()
+            let x = copy(t[..e])
+            let y = one_unit(t[e..e + width(t[e])])
+            r.add(d, d.at(a), "", "$mark$x$y", c, n, cut_text(c, n))?
+        }
+        l = d.line(d.at(b))
+        c = d.col(b)
+        t = l[..d.place(d.toks[b.to_u64()].line, d.toks[b.to_u64()].start)]
+        e = trim_end(t).len
+        if e > 0 && e < t.len {
+            let n = units(t[e..]).to_i64()
+            let q = e - 1
+            while q > 0 && t[q] & 0xc0 == 0x80 { q -= 1 }
+            let x = one_unit(t[q..e])
+            let y = copy(t[e..])
+            r.add(d, d.at(b), "", "$x$y$mark", c - n, n, cut_text(c - n, n))?
+        }
+    }
+}
+
+fn md038(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for i in d.pick([.CodeText]) {
+        let datas = d.kids_of(i, .CodeTextData)
+        if datas.len() == 0 { continue }
+        let pads = d.kids_of(i, .CodeTextPadding)
+        let has_pad = pads.len() > 0
+        let a = datas[0]
+        let z = datas[datas.len() - 1]
+        let s = d.text(a)
+        let body = trim_start(s)
+        let n1: i64 = 0
+        let tick1 = false
+        if body.len > 0 && body.len < s.len {
+            tick1 = body[0] == '`'
+            n1 = units(s[..s.len - body.len]).to_i64() - (if tick1 && !has_pad { 1 } else { 0 })
+        }
+        s = d.text(z)
+        body = trim_end(s)
+        let n2: i64 = 0
+        let tick2 = false
+        if body.len > 0 && body.len < s.len {
+            tick2 = body[body.len - 1] == '`'
+            n2 = units(s[body.len..]).to_i64() - (if tick2 && !has_pad { 1 } else { 0 })
+        }
+        let both = n1 > 0 && n2 > 0 && has_pad && !tick1 && !tick2
+        if n1 > 0 {
+            let c = if both { d.col(pads[0]) } else { d.col(a) }
+            let n = if both { n1 + d.text(pads[0]).len.to_i64() } else { n1 }
+            r.add(d, d.at(a), "", ellipsify(d.text(i), true, false), c, n, cut_text(c, n))?
+        }
+        if n2 > 0 {
+            let p = if both { pads[pads.len() - 1] } else { z }
+            let n = if both { n2 + d.text(p).len.to_i64() } else { n2 }
+            let c = d.end_col(p) - n
+            r.add(d, d.end_at(z), "", ellipsify(d.text(i), false, true), c, n, cut_text(c, n))?
+        }
+    }
+}
+
+fn label_space(d: Doc, label: u32, t: u32, start: bool, mut r: Report) fails { Invalid } {
+    let s = d.text(t)
+    let n: u64 = 0
+    while n < s.len {
+        let c = if start { s[n] } else { s[s.len - 1 - n] }
+        if c == '\n' || c == '\r' || !plain_space(c) { break }
+        n += 1
+    }
+    let line = if start { d.at(t) } else { d.end_at(t) }
+    let text = squeeze(d.text(label))
+    let context = ellipsify(text, start, !start)
+    if n == 0 {
+        r.add(d, if start { line + 1 } else { line - 1 }, "", context, 0, 0, .None)?
+        return
+    }
+    let len = n.to_i64()
+    let c = if start { d.col(t) } else { d.end_col(t) - len }
+    r.add(d, line, "", context, c, len, cut_text(c, len))?
+}
+
+fn md039(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for l in d.pick([.Label]) {
+        if d.kind(d.toks[l.to_u64()].parent) != .Link { continue }
+        for t in d.kids_of(l, .LabelText) {
+            let s = d.text(t)
+            if trim_start(s).len != s.len { label_space(d, l, t, true, mut r)? }
+            if trim_end(s).len != s.len { label_space(d, l, t, false, mut r)? }
+        }
+    }
+}
+
+fn md042(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for i in d.pick([.Link]) {
+        let label = d.path(i, [.Label, .LabelText])
+        let reference = d.kid(i, .Reference)
+        let string = d.kid(reference, .ReferenceString)
+        let resource = d.kid(i, .Resource)
+        let to = d.target(i)
+        let bad = false
+        if label != NONE && ((reference == NONE && resource == NONE) || (reference != NONE && string == NONE)) {
+            bad = d.links.target(label_key(d.text(label))) == .Some("#")
+        } else if string != NONE && to == NONE { bad = d.links.target(label_key(d.text(string))) == .Some("#") }
+        else if string == NONE && to != NONE { bad = trim(d.text(to)).eq(b"#") }
+        else if string == NONE { bad = true }
+        if bad {
+            let s = d.span(i)
+            r.add(d, d.at(i), "", ellipsify(d.text(i), false, false), s.0, s.1, .None)?
+        }
+    }
+}
+
+fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Whether a word starts or ends at `p`.
+fn edge(t: [u8], p: u64) -> bool { (p > 0 && is_word(t[p - 1])) != (p < t.len && is_word(t[p])) }
+
+/// Whether two texts of the same size differ only in case.
+fn same_word(a: [u8], b: [u8], ascii: bool) -> bool {
+    for i in 0..a.len {
+        if a[i] != b[i] && std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return !ascii && std.text.lower(copy(a)) == std.text.lower(copy(b))
+        }
+    }
+    true
+}
+
+/// Finds a name as a word, whatever its case: where it starts and where the match ends.
+fn find_name(t: [u8], name: [u8], from: u64, ascii: bool) -> Option<(u64, u64)> {
+    let left = is_word(name[0])
+    let right = is_word(name[name.len - 1])
+    let low = std.text.ascii_lower(name[0])
+    let s = from
+    while s + name.len <= t.len {
+        let c = t[s]
+        if left && c != '_' && std.text.ascii_lower(c) != low && (ascii || c < 128) || left && !edge(t, s) {
+            s += 1
+            continue
+        }
+        let k: u64 = 0
+        if left { while s + k < t.len && t[s + k] == '_' { k += 1 } }
+        loop {
+            let a = s + k
+            let e = a + name.len
+            if e <= t.len && same_word(t[a..e], name, ascii) {
+                if !right { return .Some((a, e)) }
+                let u: u64 = 0
+                while e + u < t.len && t[e + u] == '_' { u += 1 }
+                loop {
+                    if edge(t, e + u) { return .Some((a, e + u)) }
+                    if u == 0 { break }
+                    u -= 1
+                }
+            }
+            if k == 0 { break }
+            k -= 1
+        }
+        s += 1
+    }
+    .None
+}
+
+fn md044(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let names = o.words("names") ?? []
+    names.sort_by { a, b => units(b).cmp(units(a)).then(compare(a, b)) }
+    if names.len() == 0 { return }
+    let code = o.flag("code_blocks", true)
+    let html = o.flag("html_elements", true)
+    let toks: Vec<u32> = []
+    let i: u32 = 1
+    while i < d.toks.len().to_u32() {
+        let t = d.toks[i.to_u64()]
+        match t.kind {
+            .CodeFencedFence | .Definition | .Reference | .Resource => {
+                if t.parent != 0 {
+                    i = t.next
+                    continue
+                }
+            }
+            .Data => { toks.push(i) }
+            .CodeFlowValue | .CodeTextData => { if code { toks.push(i) } }
+            .HtmlFlowData | .HtmlTextData => { if html { toks.push(i) } }
+            _ => ()
+        }
+        i += 1
+    }
+    // What is already settled, by line: names that were found and addresses.
+    let done: Vec<Vec<(i64, i64)>> = []
+    let place: Map<u32, u64> = []
+    let seen: Set<u32> = []
+    for name in names {
+        if name.len() == 0 { continue }
+        let ascii = units(name) == name.len()
+        for i in toks {
+            let t = d.text(i)
+            let line = d.toks[i.to_u64()].line
+            let from: u64 = 0
+            while find_name(t, name, from, ascii) is .Some(m) {
+                from = m.1
+                let a = m.0
+                let got = copy(t[a..a + name.len()])
+                let c = d.col(i) + units(t[..a]).to_i64()
+                let n = units(got).to_i64()
+                let at: u64 = place.get(line) ?? done.len()
+                if at == done.len() {
+                    done.push([])
+                    place.insert(line, at)
+                }
+                if !has_word(names, got) && !hits(done[at], c, c + n - 1) {
+                    let links: Vec<(i64, i64)> = []
+                    if !seen.contains(i) {
+                        seen.insert(i)
+                        if find(t, b".", 0).is_some() || find(t, b":", 0).is_some() {
+                            let begin = line_starts(t)
+                            for x in parse(t, begin.view_of()) {
+                                if x.kind != .LiteralAutolink || x.html { continue }
+                                let s = units(t[..x.start.to_u64()]).to_i64() + 1
+                                let e = units(t[..x.end.to_u64()]).to_i64() + 1
+                                links.push((d.col(i) + s - 1, d.end_col(i) + e - 1))
+                            }
+                            for x in links { done[at].push(x) }
+                        }
+                    }
+                    if !hits(links, c, c + n - 1) {
+                        r.add(d, line.to_u64(), differ(name, got, ""), "", c, n, swap_text(c, n, name))?
+                    }
+                }
+                done[at].push((c, c + n - 1))
+            }
+        }
+    }
+}
+
+fn hits(list: [(i64, i64)], a: i64, b: i64) -> bool {
+    for x in list { if x.0 <= b && a <= x.1 { return true } }
+    false
+}
+
+/// The value of an attribute of an HTML tag.
+fn attribute(t: [u8], name: [u8]) -> Option<str> {
+    let p: u64 = 0
+    while p + name.len < t.len {
+        let n = space_at(t, p)
+        if n == 0 {
+            p += 1
+            continue
+        }
+        p += n
+        if p + name.len >= t.len || !same_word(t[p..p + name.len], name, true) { continue }
+        let q = t.len - trim_start(t[p + name.len..]).len
+        if q >= t.len || t[q] != '=' { continue }
+        q = t.len - trim_start(t[q + 1..]).len
+        if q < t.len && (t[q] == '\'' || t[q] == '"') { q += 1 }
+        let e = q
+        while e < t.len && t[e] != '\'' && t[e] != '"' && t[e] != '>' && space_at(t, e) == 0 { e += 1 }
+        return .Some(copy(t[q..e]))
+    }
+    .None
+}
+
+fn md045(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for i in d.pick([.Image]) {
+        let bad = false
+        for l in d.kids_of(i, .Label) { for t in d.kids_of(l, .LabelText) { if d.text(t).len == 0 { bad = true } } }
+        if !bad { continue }
+        let s: (i64, i64) = if d.one_line(i) { d.span(i) } else { (0, 0) }
+        r.add(d, d.at(i), "", "", s.0, s.1, .None)?
+    }
+    for i in d.pick_all(.HtmlText) {
+        let t = d.text(i)
+        if t.len < 4 || std.text.ascii_lower(t[1]) != 'i' { continue }
+        let tag = d.tag(i)
+        if tag.1 || std.text.lower(tag.0) != "img" || attribute(t, b"alt").is_some() { continue }
+        if attribute(t, b"aria-hidden") is .Some(v) && std.text.lower(v) == "true" { continue }
+        r.add(d, d.at(i), "", "", d.col(i), units(d.first_line(i)).to_i64(), .None)?
+    }
+}
+
+/// The character before or after a column of a line, if it belongs to a word.
+fn Doc.word_near(d: Doc, line: u32, at: u32, before: bool) -> bool {
+    let l = d.line(line.to_u64())
+    let p = d.place(line, at)
+    if before { p > 0 && is_word(l[p - 1]) } else { p < l.len && is_word(l[p]) }
+}
+
+fn emphasis(d: Doc, o: Opts, kind: Kind, part: Kind, star: str, under: str, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    for i in d.pick([kind]) {
+        let seqs = d.kids_of(i, part)
+        if seqs.len() == 0 { continue }
+        let a = seqs[0]
+        let z = seqs[seqs.len() - 1]
+        let got = if d.text(a)[0] == '*' { "asterisk" } else { "underscore" }
+        if style == "consistent" { style = got.clone() }
+        if style == got { continue }
+        if style == "underscore" && (d.word_near(d.toks[a.to_u64()].line, d.toks[a.to_u64()].start, true) || d.word_near(d.toks[z.to_u64()].end_line, d.toks[z.to_u64()].end, false)) { continue }
+        for s in [a, z] {
+            let n = d.text(s).len.to_i64()
+            r.add(d, d.at(s), differ(style, got, ""), "", d.col(s), n, swap_text(d.col(s), n, if style == "asterisk" { star } else { under }))?
+        }
+    }
+}
+
+fn md049(d: Doc, o: Opts, mut r: Report) fails { Invalid } { emphasis(d, o, .Emphasis, .EmphasisSequence, "*", "_", mut r)? }
+
+fn md050(d: Doc, o: Opts, mut r: Report) fails { Invalid } { emphasis(d, o, .Strong, .StrongSequence, "**", "__", mut r)? }
+
+/// `encodeURIComponent`, with a `#` before it.
+fn encode(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('#')
+    for c in t {
+        if std.text.is_ascii_alnum(c) || find(b"-_.!~*'()", [c], 0).is_some() { out.push_byte(c) }
+        else {
+            out.push_byte('%')
+            out.push_byte(HEX[(c >> 4).to_u64()])
+            out.push_byte(HEX[(c & 15).to_u64()])
+        }
+    }
+    out.into_str_lossy()
+}
+
+const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// Whether a character stays in the name of a heading.
+fn in_slug(c: u32) -> bool {
+    if c < 128 { return c == '-' || c == '_' || c == ' ' || std.text.is_ascii_alnum(c.to_u8()) }
+    let a: u64 = 0
+    let b = WORD_CHARS.len / 2
+    while a < b {
+        let m = (a + b) / 2
+        if WORD_CHARS[m * 2 + 1] < c { a = m + 1 } else { b = m }
+    }
+    a * 2 < WORD_CHARS.len && WORD_CHARS[a * 2] <= c
+}
+
+fn slug(t: [u8]) -> str {
+    let low = std.text.lower(copy(t))
+    let l = raw(low)
+    let out = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p < l.len {
+        let n = width(l[p])
+        if in_slug(char_at(l, p)) { if l[p] == ' ' { out.push_byte('-') } else { out.push_bytes(l[p..p + n]) } }
+        p += n
+    }
+    encode(out.view_of())
+}
+
+/// Places a link can lead to, in the order in which they appear.
+struct Places {
+    count: Map<str, u64> = []
+    /// The first place by its name in lower case.
+    low: Map<str, str> = []
+}
+
+fn Places.set(mut p: Places, name: str, n: u64) {
+    if !p.count.contains(name) {
+        let low = std.text.lower(name)
+        if !p.low.contains(low) { p.low.insert(low, name.clone()) }
+    }
+    p.count.insert(name.clone(), n)
+}
+
+/// Reads `L12` or `L12C3` at `p`, and gives where it ends, or 0.
+fn line_ref(t: [u8], p: u64) -> u64 {
+    if p >= t.len || t[p] != 'L' { return 0 }
+    let e = digits(t, p + 1)
+    if e == p + 1 { return 0 }
+    if e < t.len && t[e] == 'C' && digits(t, e + 1) > e + 1 { digits(t, e + 1) } else { e }
+}
+
+fn digits(t: [u8], p: u64) -> u64 {
+    let e = p
+    while e < t.len && t[e] >= '0' && t[e] <= '9' { e += 1 }
+    e
+}
+
+fn is_line_ref(t: [u8]) -> bool {
+    let a = line_ref(t, 1)
+    if a == 0 { return false }
+    if a == t.len { return digits(t, 2) == a }
+    t[a] == '-' && line_ref(t, a + 1) == t.len
+}
+
+fn md051(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let any_case = o.flag("ignore_case", false)
+    let ignored = o.word("ignored_pattern", "")
+    let places = Places {}
+    places.set("#top", 0)
+    for h in d.pick([.AtxHeadingText, .SetextHeadingText]) {
+        let s = std.bytes.Bytes.new()
+        let i = h + 1
+        while i < d.toks[h.to_u64()].next {
+            match d.kind(i) {
+                .Image | .Reference | .Resource => {
+                    i = d.toks[i.to_u64()].next
+                    continue
+                }
+                .CharacterEscapeValue | .CodeTextData | .Data | .MathTextData => { s.push_bytes(d.text(i)) }
+                _ => ()
+            }
+            i += 1
+        }
+        let name = slug(s.view_of())
+        if name == "#" { continue }
+        let n: u64 = places.count.get(name) ?? 0
+        if n > 0 { places.set("$name-$n", 0) }
+        places.set(name, n + 1)
+        let t = d.text(h)
+        let p: u64 = 0
+        while find(t, b"{#", p) is .Some(a) {
+            let e = a + 2
+            while e < t.len && ((t[e] >= 'a' && t[e] <= 'z') || (t[e] >= '0' && t[e] <= '9') || t[e] == '-' || t[e] == '_') { e += 1 }
+            p = a + 2
+            if e == a + 2 || e >= t.len || t[e] != '}' || !std.text.is_ascii_alnum(t[a + 2]) || !std.text.is_ascii_alnum(t[e - 1]) { continue }
+            let anchor = copy(t[a + 1..e])
+            if !places.count.contains(anchor) { places.set(anchor, 1) }
+            p = e
+        }
+    }
+    for i in d.pick_all(.HtmlText) {
+        let tag = d.tag(i)
+        if tag.0.len() == 0 || tag.1 { continue }
+        let v = attribute(d.text(i), b"id")
+        if v.is_none() && std.text.lower(tag.0) == "a" { v = attribute(d.text(i), b"name") }
+        if v is .Some(x) { places.set("#$x", 0) }
+    }
+    for kind in [Kind.Link, Kind.Definition] {
+        for i in d.pick([kind]) {
+            let up = d.toks[i.to_u64()].parent
+            if d.kind(up) == .AtxHeadingText && d.is_tab(d.toks[up.to_u64()].parent) { continue }
+            for q in d.inside(i, if kind == .Link { .ResourceDestinationString } else { .DefinitionDestinationString }) {
+                if d.text(q)[0] != '#' && d.text(q)[0] != '\\' && d.text(q)[0] != '&' { continue }
+                let s = std.bytes.Bytes.new()
+                for k in q + 1..d.toks[q.to_u64()].next { if d.kind(k) == .CharacterEscapeValue || d.kind(k) == .Data { s.push_bytes(d.text(k)) } }
+                let t = s.view_of()
+                if t.len < 2 || t[0] != '#' { continue }
+                let full = encode(t[1..])
+                if places.count.contains(full) || is_line_ref(full) { continue }
+                if ignored.len() > 0 && matches(ignored, copy(t[1..]), false)? { continue }
+                let one = d.one_line(i)
+                let x: (i64, i64) = if one { d.span(i) } else { (0, 0) }
+                let context = if one { copy(d.text(i)) } else { "" }
+                let text = copy(t)
+                if places.low.get_cloned(std.text.lower(text)) is .Some(key) {
+                    if any_case || key == text { continue }
+                    let y = d.span(q)
+                    r.add(d, d.at(i), differ(key, text, ""), context, x.0, x.1, if one { swap_text(y.0, y.1, key) } else { .None })?
+                } else { r.add(d, d.at(i), "", context, x.0, x.1, .None)? }
+            }
+        }
+    }
+}
+
+fn md052(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let ignored: Vec<str> = if o.has("ignored_labels") && o.flag("ignored_labels", true) { o.words("ignored_labels") ?? [] } else { ["x"] }
+    missing(d, d.links.refs, ignored, mut r)?
+    if o.flag("shortcut_syntax", false) { missing(d, d.links.shorts, ignored, mut r)? }
+}
+
+fn missing(d: Doc, labels: Labels, ignored: [str], mut r: Report) fails { Invalid } {
+    for l in labels.list {
+        if d.links.index.contains(l.name) || has_word(ignored, l.name) { continue }
+        for u in l.uses {
+            let line = d.line(u.line.to_u64() + 1)
+            let a = byte_at(line, u.column.to_u64())
+            let e = a + byte_at(line[a..], u.len.to_u64())
+            let text = copy(line[a..e])
+            r.add(d, u.line.to_u64() + 1, "Missing link or image reference definition: \"${l.name}\"", text, u.column.to_i64() + 1, units(text).to_i64(), .None)?
+        }
+    }
+}
+
+/// Whether a definition is complete on its line.
+fn whole_definition(l: [u8]) -> bool {
+    let p: u64 = 0
+    while p < l.len && p < 3 && l[p] == ' ' { p += 1 }
+    let rest = l
+    if p < l.len && l[p] == '[' {
+        let e = p + 1
+        while e < l.len && l[e] != ']' { e += 1 }
+        if e > p + 1 && e + 1 < l.len && l[e + 1] == ':' && l[e - 1] != '\\' { rest = l[e + 2..] }
+    }
+    trim(rest).len > 0
+}
+
+fn md053(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let ignored: Vec<str> = if o.has("ignored_definitions") && o.flag("ignored_definitions", true) { o.words("ignored_definitions") ?? [] } else { ["//"] }
+    for twice in [false, true] {
+        for x in d.links.defs {
+            if x.twice != twice || has_word(ignored, x.name) { continue }
+            if !twice && (d.links.refs.index.contains(x.name) || d.links.shorts.index.contains(x.name)) { continue }
+            let l = d.line(x.line.to_u64() + 1)
+            let what = if twice { "Duplicate" } else { "Unused" }
+            let fix: Option<Fix> = if whole_definition(l) { .Some(Fix { delete: .Some(0 - 1) }) } else { .None }
+            r.add(d, x.line.to_u64() + 1, "$what link or image reference definition: \"${x.name}\"", ellipsify(l, false, false), 1, units(l).to_i64(), move fix)?
+        }
+    }
+}
+
+/// Whether an address can stand in `<` and `>`.
+fn can_autolink(t: [u8]) -> bool {
+    for c in t { if c == ' ' || c == '<' || c == '>' { return false } }
+    let e: u64 = 0
+    while e < t.len && (std.text.is_ascii_alnum(t[e]) || t[e] == '+' || t[e] == '-' || t[e] == '.') { e += 1 }
+    if e == 0 || e >= t.len || t[e] != ':' || !std.text.is_ascii_alpha(t[0]) { return false }
+    let scheme = std.text.lower(copy(t[..e]))
+    if !has_word(["http", "https", "ws", "wss", "ftp"], scheme) { return true }
+    let p = e + 1
+    while p < t.len && (t[p] == '/' || t[p] == '\\') { p += 1 }
+    p < t.len && t[p] != '?' && t[p] != '#'
+}
+
+/// Puts a backslash before each of two characters.
+fn escape(t: [u8], a: u8, b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in t {
+        if c == a || c == b { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+fn unescape(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p < t.len {
+        if t[p] == '\\' && p + 1 < t.len && t[p + 1] > ' ' && t[p + 1] < 127 && !std.text.is_ascii_alnum(t[p + 1]) { p += 1 }
+        out.push_byte(t[p])
+        p += 1
+    }
+    out.into_str_lossy()
+}
+
+fn md054(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let auto = o.flag("autolink", true)
+    let inline = o.flag("inline", true)
+    let full = o.flag("full", true)
+    let collapsed = o.flag("collapsed", true)
+    let shortcut = o.flag("shortcut", true)
+    let url_inline = o.flag("url_inline", true)
+    if auto && inline && full && collapsed && shortcut && url_inline { return }
+    for i in d.pick([.Autolink, .Image, .Link]) {
+        let image = d.kind(i) == .Image
+        let label = ""
+        let to = ""
+        let bad = false
+        if d.kind(i) == .Autolink {
+            let x = d.kid(i, .AutolinkEmail)
+            if x == NONE { x = d.kid(i, .AutolinkProtocol) }
+            if x != NONE { to = copy(d.text(x)) }
+            label = to.clone()
+            bad = !auto && to.len() > 0
+        } else {
+            let x = d.path(i, [.Label, .LabelText])
+            if x != NONE { label = copy(d.text(x)) }
+            let y = d.target(i)
+            if y != NONE { to = copy(d.text(y)) }
+            if to.len() > 0 {
+                let title = d.path(i, [.Resource, .ResourceTitle, .ResourceTitleString])
+                bad = !inline || (!url_inline && auto && !image && (title == NONE || d.text(title).len == 0) && label == to && can_autolink(to))
+            } else {
+                let reference = d.kid(i, .Reference)
+                let s = d.kid(reference, .ReferenceString)
+                let key = if s != NONE && d.text(s).len > 0 { label_key(d.text(s)) } else { label_key(label) }
+                to = d.links.target(key) ?? ""
+                bad = to.len() > 0 && (if reference == NONE { !shortcut } else if s == NONE { !collapsed } else { !full })
+            }
+        }
+        if !bad { continue }
+        let x: (i64, i64) = (0, 0)
+        let fix: Option<Fix> = .None
+        if d.one_line(i) {
+            x = d.span(i)
+            let can_auto = auto && !image && can_autolink(to)
+            if inline && label.len() > 0 && (url_inline || !can_auto) {
+                let mark = if image { "!" } else { "" }
+                let a = escape(label, '[', ']')
+                let b = escape(to, '(', ')')
+                fix = swap_text(x.0, x.1, "$mark[$a]($b)")
+            } else if can_auto {
+                let b = unescape(to)
+                fix = swap_text(x.0, x.1, "<$b>")
+            }
+        }
+        r.add(d, d.at(i), "", ellipsify(d.first_line(i), false, false), x.0, x.1, move fix)?
+    }
+}
+
+/// Whether a cell has a pipe at its start or end.
+fn Doc.pipe(d: Doc, cell: u32, last: bool) -> bool {
+    let found = false
+    for c in d.kids(cell) {
+        if d.kind(c) == .LinePrefix || d.kind(c) == .Whitespace { continue }
+        found = d.kind(c) == .TableCellDivider
+        if !last { return found }
+    }
+    found
+}
+
+fn md055(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "consistent")
+    let want = style.clone()
+    let lead = want != "no_leading_or_trailing" && want != "trailing_only"
+    let trail = want != "no_leading_or_trailing" && want != "leading_only"
+    let table: u32 = NONE
+    for row in d.pick([.TableDelimiterRow, .TableRow]) {
+        if style == "per_table" {
+            let t = d.above(row, [.Table])
+            if t != table {
+                want = "consistent"
+                table = t
+            }
+        }
+        let cells = d.kids(row)
+        let a = cells[0]
+        let z = cells[cells.len() - 1]
+        let has_lead = d.pipe(a, false)
+        let has_trail = d.pipe(z, true)
+        let got = if has_lead { if has_trail { "leading_and_trailing" } else { "leading_only" } } else if has_trail { "trailing_only" } else { "no_leading_or_trailing" }
+        if want == "consistent" {
+            want = got.clone()
+            lead = has_lead
+            trail = has_trail
+        }
+        if want == got { continue }
+        if has_lead != lead {
+            let what = if lead { "Missing" } else { "Unexpected" }
+            let c = d.col(row)
+            r.add(d, d.at(a), differ(want, got, "$what leading pipe"), "", c, d.col(a) - c + 1, .None)?
+        }
+        if has_trail != trail {
+            let what = if trail { "Missing" } else { "Unexpected" }
+            let c = d.end_col(z) - 1
+            r.add(d, d.end_at(z), differ(want, got, "$what trailing pipe"), "", c, d.end_col(row) - c, .None)?
+        }
+    }
+}
+
+fn md056(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    let table: u32 = NONE
+    let want: u64 = 0
+    for row in d.pick([.TableDelimiterRow, .TableRow]) {
+        let t = d.above(row, [.Table])
+        if t != table {
+            want = 0
+            table = t
+        }
+        let cells: Vec<u32> = []
+        for c in d.kids(row) {
+            let k = d.kind(c)
+            if k == .TableData || k == .TableDelimiter || k == .TableHeader { cells.push(c) }
+        }
+        let got = cells.len()
+        if want == 0 { want = got }
+        let end = d.end_col(row)
+        if got < want { r.add(d, d.end_at(row), differ("$want", "$got", "Too few cells, row will be missing data"), "", end - 1, 1, .None)? }
+        else if got > want {
+            let c = d.col(cells[want])
+            r.add(d, d.end_at(row), differ("$want", "$got", "Too many cells, extra data will be missing"), "", c, end - c, .None)?
+        }
+    }
+}
+
+fn md058(d: Doc, _o: Opts, mut r: Report) fails { Invalid } {
+    for t in d.pick([.Table]) { block_edges(d, d.at(t), d.end_at(t), mut r)? }
+}
+
+/// Only words, in lower case, with single spaces.
+fn plain_words(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in t { out.push_byte(if std.text.is_ascii_alnum(c) { std.text.ascii_lower(c) } else { ' ' }) }
+    let s = squeeze(out.view_of())
+    copy(trim(s))
+}
+
+fn md059(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let bad: Vec<str> = ["click here", "here", "link", "more"]
+    if o.words("prohibited_texts") is .Some(l) {
+        bad = []
+        for x in l { bad.push(plain_words(x)) }
+    }
+    for i in d.pick([.Link]) {
+        for l in d.kids_of(i, .Label) {
+            for t in d.kids_of(l, .LabelText) {
+                let code = false
+                for c in d.kids(t) { if d.kind(c) == .CodeText || d.kind(c) == .HtmlText { code = true } }
+                if code || !has_word(bad, plain_words(d.text(t))) { continue }
+                let s: (i64, i64) = if d.one_line(t) { d.span(t) } else { (0, 0) }
+                r.add(d, d.at(t), "", ellipsify(d.text(l), false, false), s.0, s.1, .None)?
+            }
+        }
+    }
+}
+
+/// How wide the text is on the screen. Control characters have no width.
+fn columns(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in t {
+        if c >= 128 { return std.text.str_width(copy(t)) }
+        if c >= 32 && c < 127 { n += 1 }
+    }
+    n
+}
+
+struct Pipe {
+    line: u32
+    column: i64
+    detail: str
+    at: i64
+    delete: i64
+    insert: bool
+}
+
+/// Pipes of a row with their places on the screen.
+fn Doc.pipes(d: Doc, row: u32) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    let l = d.line(d.at(row))
+    let begin = d.starts[d.at(row) - 1]
+    let same = d.clear_starts.len() == 0
+    let from: u64 = 0
+    let at: u64 = 0
+    for p in d.inside(row, .TableCellDivider) {
+        let e = if same { (d.toks[p.to_u64()].start - begin).to_u64() } else { byte_at(l, (d.col(p) - 1).to_u64()) }
+        at += columns(l[from..e])
+        from = e
+        out.push((p, at))
+    }
+    out
+}
+
+fn Doc.unaligned(d: Doc, rows: [u32], detail: str) -> Vec<Pipe> {
+    let out: Vec<Pipe> = []
+    let head = d.pipes(rows[0])
+    for row in rows[1..] {
+        let left: Vec<u64> = []
+        for h in head { if !left.contains(h.1) { left.push(h.1) } }
+        for p in d.pipes(row) {
+            if left.len() == 0 { break }
+            let found = false
+            for i in 0..left.len() {
+                if left[i] == p.1 {
+                    let _ = left.swap_remove(i) ?? 0
+                    found = true
+                    break
+                }
+            }
+            if !found { out.push(Pipe { line: d.toks[p.0.to_u64()].line, column: d.col(p.0), detail: detail.clone(), at: 0, delete: 0, insert: false }) }
+        }
+    }
+    out
+}
+
+/// Whether only a list's mark stands before a place.
+fn after_bullet(l: [u8], at: i64) -> bool {
+    let t = l[..byte_at(l, at.to_u64() - 1)]
+    if t.len == 0 { return false }
+    let c = t[t.len - 1]
+    if c != '-' && c != '+' && c != '*' { return false }
+    for x in t[..t.len - 1] { if x != '>' && !plain_space(x) && x != 11 { return false } }
+    true
+}
+
+fn md060(d: Doc, o: Opts, mut r: Report) fails { Invalid } {
+    let style = o.word("style", "any")
+    let aligned = style == "any" || style == "aligned"
+    let compact = style == "any" || style == "compact"
+    let tight = style == "any" || style == "tight"
+    let rule_line = o.flag("aligned_delimiter", false)
+    for t in d.pick([.Table]) {
+        let rows: Vec<u32> = []
+        for i in t + 1..d.toks[t.to_u64()].next { if d.kind(i) == .TableDelimiterRow || d.kind(i) == .TableRow { rows.push(i) } }
+        let best: Vec<Pipe> = []
+        if aligned { best = d.unaligned(rows, "Table pipe does not align with header for style \"aligned\"") }
+        let loose: Vec<Pipe> = []
+        let close: Vec<Pipe> = []
+        if (compact || tight) && !(aligned && best.len() == 0) {
+            if rule_line {
+                loose = d.unaligned(rows.view_of()[..if rows.len() < 2 { rows.len() } else { 2 }], "Table pipe does not align with header for option \"aligned_delimiter\"")
+                close = loose.clone()
+            }
+            for row in rows { d.gaps(row, mut loose, mut close) }
+        }
+        if compact && (!aligned || loose.len() < best.len()) { best = move loose }
+        if tight && (close.len() < best.len() || (!aligned && !compact)) { best = move close }
+        for p in best {
+            let fix: Option<Fix> = .None
+            if p.at > 0 {
+                if p.insert {
+                    if !after_bullet(d.line(p.line.to_u64()), p.at) { fix = .Some(Fix { column: p.at, insert: .Some(" ") }) }
+                } else { fix = cut_text(p.at, p.delete) }
+            }
+            r.add(d, p.line.to_u64(), p.detail, "", p.column, 1, move fix)?
+        }
+    }
+}
+
+/// Finds pipes of a row with the wrong space around them, for two styles.
+fn Doc.gaps(d: Doc, row: u32, mut loose: Vec<Pipe>, mut close: Vec<Pipe>) {
+    let parts: Vec<u32> = []
+    for i in row + 1..d.toks[row.to_u64()].next {
+        let k = d.kind(i)
+        if k == .TableCellDivider || k == .TableContent || k == .Whitespace { parts.push(i) }
+    }
+    for i in 0..parts.len() {
+        if d.kind(parts[i]) != .TableCellDivider { continue }
+        let p = Pipe { line: d.toks[parts[i].to_u64()].line, column: d.col(parts[i]), detail: "", at: 0, delete: 0, insert: false }
+        for left in [true, false] {
+            if (left && i == 0) || (!left && i + 1 >= parts.len()) { continue }
+            let q = if left { parts[i - 1] } else { parts[i + 1] }
+            let side = if left { "left" } else { "right" }
+            if d.kind(q) == .Whitespace {
+                if !left && d.toks[q.to_u64()].end == d.toks[row.to_u64()].end { continue }
+                let n = d.text(q).len.to_i64()
+                if n != 1 { loose.push(Pipe { detail: "Table pipe has extra space to the $side for style \"compact\"", at: d.col(q), delete: n - 1, ..p }) }
+                close.push(Pipe { detail: "Table pipe has space to the $side for style \"tight\"", at: d.col(q), delete: n, ..p })
+            } else {
+                loose.push(Pipe { detail: "Table pipe is missing space to the $side for style \"compact\"", at: if left { d.end_col(q) } else { d.col(q) }, insert: true, ..p })
+            }
+        }
+    }
+}

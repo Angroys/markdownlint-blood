@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: MIT
+
+/// Finds the files to lint: files, folders and patterns.
+namespace mdlint
+
+/// Splits a path at its slashes.
+fn parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in path.split("/") { if x.len() > 0 && x != "." { out.push(x.clone()) } }
+    out
+}
+
+/// Writes out `{a,b}` as separate patterns.
+fn braces(pattern: str) -> Vec<str> {
+    let t = raw(pattern)
+    let a: u64 = 0
+    while a < t.len && t[a] != '{' { a += if t[a] == '\\' { 2 } else { 1 } }
+    if a >= t.len { return [pattern.clone()] }
+    let cuts: Vec<u64> = [a]
+    let deep: u64 = 0
+    let e = a
+    while e < t.len {
+        if t[e] == '{' { deep += 1 }
+        if t[e] == '}' {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        if t[e] == ',' && deep == 1 { cuts.push(e) }
+        e += 1
+    }
+    if e >= t.len || cuts.len() == 1 { return [pattern.clone()] }
+    cuts.push(e)
+    let out: Vec<str> = []
+    for i in 1..cuts.len() {
+        let s = std.bytes.Bytes.new()
+        s.push_bytes(t[..a])
+        s.push_bytes(t[cuts[i - 1] + 1..cuts[i]])
+        s.push_bytes(t[e + 1..])
+        for x in braces(s.into_str_lossy()) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// Whether one name fits one part of a pattern.
+fn name_fits(p: [u8], t: [u8], fold: bool) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    loop {
+        if i < p.len && p[i] == '*' {
+            star = .Some((i + 1, j))
+            i += 1
+            continue
+        }
+        if j == t.len { return i == p.len }
+        let step: u64 = 0
+        let size: u64 = 1
+        if i < p.len {
+            if p[i] == '?' {
+                step = 1
+                size = width(t[j])
+            } else if p[i] == '[' && set_end(p, i) > 0 {
+                if in_class(p[i + 1..set_end(p, i)], t[j]) { step = set_end(p, i) + 1 - i }
+            } else {
+                let c = i
+                if p[i] == '\\' && i + 1 < p.len { c += 1 }
+                if p[c] == t[j] || (fold && std.text.ascii_lower(p[c]) == std.text.ascii_lower(t[j])) { step = c + 1 - i }
+            }
+        }
+        if step > 0 {
+            i += step
+            j += size
+            continue
+        }
+        let .Some(s) = star else { return false }
+        i = s.0
+        j = s.1 + 1
+        star = .Some((i, j))
+        if j > t.len { return false }
+    }
+}
+
+fn set_end(p: [u8], at: u64) -> u64 {
+    let e = at + 2
+    while e < p.len && p[e] != ']' { e += 1 }
+    if e < p.len { e } else { 0 }
+}
+
+fn in_class(s: [u8], c: u8) -> bool {
+    let not = s.len > 0 && (s[0] == '!' || s[0] == '^')
+    let i: u64 = if not { 1 } else { 0 }
+    let found = false
+    while i < s.len {
+        if i + 2 < s.len && s[i + 1] == '-' {
+            if c >= s[i] && c <= s[i + 2] { found = true }
+            i += 3
+        } else {
+            if s[i] == c { found = true }
+            i += 1
+        }
+    }
+    found != not
+}
+
+/// Whether a path fits a pattern, both in parts. Names with a dot must be asked for.
+fn fits_path(p: [str], t: [str], dot: bool, fold: bool) -> bool {
+    if p.len == 0 { return t.len == 0 }
+    if p[0] == "**" {
+        if fits_path(p[1..], t, dot, fold) { return p.len > 1 || t.len == 0 }
+        return t.len > 0 && (dot || !t[0].starts_with(".")) && fits_path(p, t[1..], dot, fold)
+    }
+    if t.len == 0 || (!dot && t[0].starts_with(".") && !p[0].starts_with(".")) { return false }
+    name_fits(p[0], t[0], fold) && fits_path(p[1..], t[1..], dot, fold)
+}
+
+fn is_pattern(s: str) -> bool {
+    for c in raw(s) { if c == '*' || c == '?' || c == '[' || c == '{' { return true } }
+    false
+}
+
+/// Collects the files under a folder that fit one of the patterns.
+fn collect(dir: str, mut at: Vec<str>, list: [Vec<str>], dot: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if at.len() > 60 { return }
+    let names = std.sys.Fs.list(if dir.len() == 0 { "." } else { dir }) ?? []
+    for n in names {
+        let hidden = n.name.starts_with(".")
+        if hidden && !dot {
+            let asked = false
+            for p in list { for x in p { if x.starts_with(".") { asked = true } } }
+            if !asked { continue }
+        }
+        let path = if dir.len() == 0 { n.name.clone() } else if dir.ends_with("/") { "$dir${n.name}" } else { "$dir/${n.name}" }
+        let kind = n.kind
+        if kind == .Symlink { kind = real_kind(path) }
+        at.push(n.name.clone())
+        if kind == .Dir {
+            let deeper = false
+            for p in list { if p.len() > at.len() || has_word(p, "**") { deeper = true } }
+            if deeper { collect(path, mut at, list, dot, mut out) }
+        } else if kind == .File { for p in list { if fits_path(p, at, dot, true) {
+            out.push(path)
+            break
+        } } }
+        at.truncate(at.len() - 1)
+    }
+}
+
+/// What a path is, without following a link. Nothing if it isn't there.
+fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(path)?.kind) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn real_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } {
+    let full = std.sys.Fs.resolve(path) ?? ""
+    if full.len() == 0 { return .Other }
+    kind_of(full) ?? .Other
+}
+
+/// Files that fit a pattern, named from the working folder.
+fn glob(pattern: str, cwd: str, dot: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let seen: Set<str> = []
+    for one in braces(pattern) {
+        let all = parts(one)
+        let base = if one.starts_with("/") { "/" } else { "" }
+        let k: u64 = 0
+        while k + 1 < all.len() && !is_pattern(all[k]) {
+            base = if base.len() == 0 { all[k].clone() } else if base == "/" { "/${all[k]}" } else { "$base/${all[k]}" }
+            k += 1
+        }
+        let rest: Vec<str> = []
+        for i in k..all.len() { rest.push(all[i].clone()) }
+        if rest.len() == 0 { continue }
+        let found: Vec<str> = []
+        let at: Vec<str> = []
+        collect(base, mut at, [rest], dot, mut found)
+        for f in found {
+            let name = if f.starts_with("/") { std.path.relative(cwd, f) } else { std.path.normalize(f) }
+            if !seen.contains(name) {
+                seen.insert(name.clone())
+                out.push(name)
+            }
+        }
+    }
+}
+
+/// What a name on the command line stands for: files, a folder's Markdown files or a pattern's files.
+pub fn find_files(name: str, cwd: str, dot: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    if kind_of(name) is .Some(k) {
+        if k == .Dir { glob("${folder(name)}**/*.{md,markdown}", cwd, dot, mut out) } else { out.push(name.clone()) }
+    } else { glob(name, cwd, dot, mut out) }
+}
+
+fn folder(name: str) -> str { if name.ends_with("/") { name.clone() } else { "$name/" } }
+
+pub fn absolute(cwd: str, name: str) -> str { std.path.normalize(if name.starts_with("/") { name.clone() } else { "$cwd/$name" }) }
+
+/// Leaves out what `--ignore` names.
+pub fn leave_out(mut list: Vec<str>, name: str, cwd: str, dot: bool) needs { std.sys.Fs } {
+    let full = absolute(cwd, name)
+    let patterns: Vec<Vec<str>> = []
+    if kind_of(name) is .Some(k) {
+        if k == .Dir { patterns.push(parts("${folder(full)}**")) }
+    } else { for x in braces(full) { patterns.push(parts(x)) } }
+    let kept: Vec<str> = []
+    for f in list {
+        let path = absolute(cwd, f)
+        let gone = path == full
+        let at = parts(path)
+        for p in patterns { if fits_path(p, at, dot, false) { gone = true } }
+        if !gone { kept.push(f.clone()) }
+    }
+    list = move kept
+}
+
+/// A line of an ignore file, as Git reads it.
+struct Skip {
+    parts: Vec<str>
+    back: bool
+    folder: bool
+}
+
+fn read_skips(text: str) -> Vec<Skip> {
+    let out: Vec<Skip> = []
+    let t = raw(text)
+    let begin = line_starts(t)
+    for i in 1..begin.len() + 1 {
+        let l = cut(t, begin.view_of(), i)
+        if l.len > 0 && l[l.len - 1] == '\r' { l = l[..l.len - 1] }
+        while l.len > 0 && l[l.len - 1] == ' ' && !(l.len > 1 && l[l.len - 2] == '\\') { l = l[..l.len - 1] }
+        if l.len == 0 || l[0] == '#' { continue }
+        let back = l[0] == '!'
+        if back { l = l[1..] }
+        let folder = l.len > 0 && l[l.len - 1] == '/'
+        if folder { l = l[..l.len - 1] }
+        if l.len == 0 { continue }
+        let list: Vec<str> = []
+        // Without a slash inside it, a name counts in every folder.
+        if find(l, b"/", 0).is_none() { list.push("**") }
+        for x in parts(copy(l)) { list.push(x.clone()) }
+        out.push(Skip { parts: list, back, folder })
+    }
+    out
+}
+
+fn skipped(list: [Skip], path: [str], folder: bool) -> bool {
+    let out = false
+    for s in list {
+        if s.folder && !folder { continue }
+        if fits_path(s.parts, path, true, true) { out = !s.back }
+    }
+    out
+}
+
+/// Leaves out what an ignore file names. Files outside the working folder stay.
+pub fn ignore(files: [str], text: str, cwd: str) -> Vec<str> {
+    let list = read_skips(text)
+    let kept: Vec<str> = []
+    for f in files {
+        let name = std.path.relative(cwd, absolute(cwd, f))
+        let gone = false
+        if !name.starts_with("../") {
+            let path = parts(name)
+            // A folder that is left out takes its files with it.
+            for i in 1..path.len() + 1 { if skipped(list, path.view_of()[..i], i < path.len()) { gone = true } }
+        }
+        if !gone { kept.push(f.clone()) }
+    }
+    kept
+}

@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+
+/// Text as JavaScript sees it: lengths in UTF-16 units and its idea of white space.
+namespace mdlint
+
+/// How many UTF-16 units the text has.
+pub fn units(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in t {
+        if c & 0xc0 != 0x80 { n += if c >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The byte where unit `n` starts, or the text's end.
+pub fn byte_at(t: [u8], n: u64) -> u64 {
+    let u: u64 = 0
+    let p: u64 = 0
+    while p < t.len && u < n {
+        u += if t[p] >= 0xf0 { 2 } else { 1 }
+        p += width(t[p])
+    }
+    if p > t.len { t.len } else { p }
+}
+
+/// Whether white space starts at `p`, and its length.
+fn space_at(t: [u8], p: u64) -> u64 {
+    let c = t[p]
+    if c < 128 { return if c == ' ' || (c >= 9 && c <= 13) { 1 } else { 0 } }
+    if c < 0xc2 || c > 0xef { return 0 }
+    let k = class_at(t, p)
+    if k.0 == 1 { k.1 } else { 0 }
+}
+
+fn trim_start(t: [u8]) -> [u8] {
+    let p: u64 = 0
+    while p < t.len {
+        let n = space_at(t, p)
+        if n == 0 { break }
+        p += n
+    }
+    t[p..]
+}
+
+fn trim_end(t: [u8]) -> [u8] {
+    let e = t.len
+    while e > 0 {
+        let q = e - 1
+        while q > 0 && t[q] & 0xc0 == 0x80 { q -= 1 }
+        if space_at(t, q) != e - q { break }
+        e = q
+    }
+    t[..e]
+}
+
+fn trim(t: [u8]) -> [u8] { trim_start(trim_end(t)) }
+
+/// Where `word` first stands from `from` on.
+fn find(t: [u8], word: [u8], from: u64) -> Option<u64> {
+    if word.len == 0 || t.len < word.len { return .None }
+    let last = t.len - word.len
+    let p = from
+    while p <= last {
+        if t[p] == word[0] && t[p..p + word.len].eq(word) { return .Some(p) }
+        p += 1
+    }
+    .None
+}
+
+fn starts(t: [u8], word: [u8]) -> bool { t.len >= word.len && t[..word.len].eq(word) }
+
+fn ends(t: [u8], word: [u8]) -> bool { t.len >= word.len && t[t.len - word.len..].eq(word) }
+
+/// The bytes of a text.
+@inline
+fn raw(t: [u8]) -> [u8] { t }
+
+/// A copy as text.
+fn copy(t: [u8]) -> str { std.text.from_utf8_lossy(t) }
+
+/// Shortens long text to its first, last or outer 30 units.
+fn ellipsify(t: [u8], start: bool, end: bool) -> str {
+    let n = units(t)
+    if n <= 30 { return copy(t) }
+    if start && end {
+        let a = copy(t[..byte_at(t, 15)])
+        let b = copy(t[byte_at(t, n - 15)..])
+        return "$a...$b"
+    }
+    if end {
+        let b = copy(t[byte_at(t, n - 30)..])
+        return "...$b"
+    }
+    let a = copy(t[..byte_at(t, 30)])
+    "$a..."
+}
+
+/// Runs of white space as single spaces.
+fn squeeze(t: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p < t.len {
+        let n = space_at(t, p)
+        if n == 0 {
+            out.push_byte(t[p])
+            p += 1
+            continue
+        }
+        while p < t.len {
+            let m = space_at(t, p)
+            if m == 0 { break }
+            p += m
+        }
+        out.push_byte(' ')
+    }
+    out.into_str_lossy()
+}
+
+/// The form in which the rules compare link labels.
+fn label_key(t: [u8]) -> str {
+    let low = std.text.lower(copy(t))
+    squeeze(trim(low))
+}
+
+/// Whether the line is empty for the rules: comments and quote marks don't count.
+pub fn is_blank(line: [u8]) -> bool {
+    let first = trim_start(line)
+    if first.len == 0 { return true }
+    let c = first[0]
+    // Only a comment's start or end or a quote mark can still make it blank.
+    if c != '<' && c != '>' && find(first, b"-->", 0).is_none() { return false }
+    let s: Vec<u8> = []
+    for x in line { s.push(x) }
+    loop {
+        let a = find(s.view_of(), b"<!--", 0)
+        let b = find(s.view_of(), b"-->", 0)
+        let from: u64 = 0
+        let to: u64 = 0
+        if b is .Some(e) {
+            to = e + 3
+            if a is .Some(x) && x <= e { from = x }
+        } else if a is .Some(x) {
+            from = x
+            to = s.len()
+        } else { break }
+        let next: Vec<u8> = []
+        for i in 0..from { next.push(s[i]) }
+        for i in to..s.len() { next.push(s[i]) }
+        s = next
+    }
+    let p: u64 = 0
+    while p < s.len() {
+        let n = if s[p] == '>' { 1 } else { space_at(s.view_of(), p) }
+        if n == 0 { return false }
+        p += n
+    }
+    true
+}
+
+/// Replaces what comments say with dots, so that no rule looks at it. Empty if nothing changed.
+pub fn clear_comments(t: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let done: u64 = 0
+    let i: u64 = 0
+    while find(t, b"<!--", i) is .Some(a) {
+        let .Some(j) = find(t, b"-->", a + 2) else { break }
+        if j > a + 4 {
+            let c = t[a + 4..j]
+            let l = a
+            while l > 0 && t[l - 1] != '\n' { l -= 1 }
+            let before = t[l..a]
+            let q: u64 = 0
+            while q < before.len && before[q] == ' ' { q += 1 }
+            let table = q < before.len && before[q] == '|' && find(c, b"\n", 0).is_some()
+            let bad = table || c[0] == '>' || starts(c, b"->") || c[c.len - 1] == '-' || find(c, b"--", 0).is_some()
+            if trim(before).len == 0 || !bad {
+                out.push_bytes(t[done..a + 4])
+                let p: u64 = 0
+                while p < c.len {
+                    let b = c[p]
+                    if b == '\n' { out.push_byte(b) }
+                    else if b == ' ' {
+                        let e = p
+                        while e < c.len && c[e] == ' ' { e += 1 }
+                        let dot = e < c.len && c[e] == '\n'
+                        for _ in p..e { out.push_byte(if dot { '.' } else { ' ' }) }
+                        p = e
+                        continue
+                    } else {
+                        out.push_byte('.')
+                        if b >= 0xf0 { out.push_byte('.') }
+                    }
+                    p += width(b)
+                }
+                done = j
+            }
+        }
+        i = j + 3
+    }
+    if done > 0 { out.push_bytes(t[done..]) }
+    out
+}
+
+/// A number the way JavaScript prints it.
+fn number(x: f64) -> str {
+    if x == x.floor() && x < 1e15 && x > 0.0 - 1e15 {
+        let i = x.to_i64()
+        return "$i"
+    }
+    if x != x { return "NaN" }
+    "$x"
+}
+
+const ORDER: [u8; 95] = b" _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789aAbBcCdDeEfFgGhHiIjJkKlLmMnNoOpPqQrRsStTuUvVwWxXyYzZ"
+
+/// The rank of an ASCII character: letters rank by the alphabet, not by case.
+fn rank(c: u32) -> u32 {
+    if c >= 128 { return 1000 + c }
+    if c >= 'a' && c <= 'z' { return 200 + c }
+    if c >= 'A' && c <= 'Z' { return 232 + c }
+    let b = c.to_u8()
+    for i in 0..44 { if ORDER[i] == b { return i.to_u32() + 10 } }
+    if c >= 9 && c <= 13 { c - 8 } else { 0 }
+}
+
+/// Compares text as `localeCompare` does for ASCII: the case only decides between equal words.
+pub fn compare(a: str, b: str) -> std.Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    let case: std.Ordering = .Equal
+    let x = raw(a)
+    let y = raw(b)
+    loop {
+        while i < x.len && x[i] < 128 && rank(x[i].to_u32()) == 0 { i += 1 }
+        while j < y.len && y[j] < 128 && rank(y[j].to_u32()) == 0 { j += 1 }
+        if i >= x.len || j >= y.len {
+            if i < x.len { return .Greater }
+            if j < y.len { return .Less }
+            return case
+        }
+        let r = rank(x[i].to_u32())
+        let s = rank(y[j].to_u32())
+        if r != s { return r.cmp(s) }
+        // Lower case comes first.
+        if x[i] != y[j] && case == .Equal { case = y[j].cmp(x[i]) }
+        i += 1
+        j += 1
+    }
+}

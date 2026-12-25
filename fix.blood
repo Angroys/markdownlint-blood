@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT
+// Follows markdownlint's applyFixes, Copyright (c) David Anson.
+
+/// Applies fixes to a text.
+namespace mdlint
+
+struct Edit {
+    line: u64
+    column: u64
+    delete: i64
+    insert: str
+}
+
+/// The line ending that a text uses most.
+fn ending(t: [u8]) -> str {
+    let cr: u64 = 0
+    let lf: u64 = 0
+    let crlf: u64 = 0
+    for i in 0..t.len {
+        if t[i] == '\n' { if i > 0 && t[i - 1] == '\r' { crlf += 1 } else { lf += 1 } }
+        else if t[i] == '\r' && !(i + 1 < t.len && t[i + 1] == '\n') { cr += 1 }
+    }
+    if cr + lf + crlf == 0 || (lf >= crlf && lf >= cr) { "\n" } else if crlf >= cr { "\r\n" } else { "\r" }
+}
+
+/// The text after all fixes that don't get in each other's way.
+pub fn apply_fixes(t: [u8], found: [Problem]) -> std.bytes.Bytes {
+    let edits: Vec<Edit> = []
+    for p in found {
+        let .Some(f) = p.fix else { continue }
+        edits.push(Edit { line: if f.line > 0 { f.line } else { p.line }, column: if f.column > 0 { f.column.to_u64() } else { 1 }, delete: f.delete ?? 0, insert: f.insert.clone() ?? "" })
+    }
+    // From the end to the start; deleted lines come last on their line.
+    edits.sort_by { a, b =>
+        b.line.cmp(a.line).then((a.delete < 0).cmp(b.delete < 0)).then(b.column.cmp(a.column)).then(b.insert.len().cmp(a.insert.len()))
+    }
+    let list: Vec<Edit> = []
+    for e in edits {
+        if list.len() > 0 {
+            let l = list[list.len() - 1].clone()
+            if l.line == e.line && l.column == e.column {
+                if l.delete == e.delete && l.insert == e.insert { continue }
+                if e.insert.len() == 0 && e.delete > 0 && l.insert.len() > 0 && l.delete == 0 {
+                    list[list.len() - 1] = Edit { insert: l.insert, ..e }
+                    continue
+                }
+            }
+        }
+        list.push(e.clone())
+    }
+    let eol = ending(t)
+    // Edits of a line, from its last one; then the lines are put together from the first.
+    let out = std.bytes.Bytes.new()
+    let k = list.len()
+    let line: u64 = 0
+    let p: u64 = 0
+    let first = true
+    loop {
+        let e = p
+        while e < t.len && t[e] != '\n' && t[e] != '\r' { e += 1 }
+        line += 1
+        let from = k
+        while from > 0 && list[from - 1].line == line { from -= 1 }
+        let body: Vec<u8> = []
+        let gone = false
+        if from < k {
+            for b in t[p..e] { body.push(b) }
+            let last: i64 = 0 - 1
+            for i in from..k {
+                let x = list[i].clone()
+                let at = x.column.to_i64() - 1
+                if last < 0 || x.delete < 0 || at + x.delete <= last - (if x.delete > 0 { 0 } else { 1 }) {
+                    if x.delete < 0 { gone = true }
+                    else {
+                        let a = byte_at(body.view_of(), at.to_u64())
+                        let z = a + byte_at(body.view_of()[a..], x.delete.to_u64())
+                        let next = std.bytes.Bytes.new()
+                        next.push_bytes(body.view_of()[..a])
+                        for b in raw(x.insert) { if b == '\n' { next.push_str(eol) } else { next.push_byte(b) } }
+                        next.push_bytes(body.view_of()[z..])
+                        body = next.into_vec()
+                        gone = false
+                    }
+                }
+                last = at
+            }
+        }
+        if !gone {
+            if !first { out.push_str(eol) }
+            first = false
+            if from < k { out.push_bytes(body.view_of()) } else { out.push_bytes(t[p..e]) }
+        }
+        k = from
+        if e >= t.len { break }
+        p = if t[e] == '\r' && e + 1 < t.len && t[e + 1] == '\n' { e + 2 } else { e + 1 }
+    }
+    out
+}

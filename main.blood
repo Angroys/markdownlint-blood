@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: MIT
+// The options and messages follow markdownlint-cli, Copyright (c) Igor Shubovych.
+
+/// The command line program.
+namespace mdlint.main
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = """
+    Usage: markdownlint-blood [options] [files|directories|globs...]
+
+    Checks Markdown files by the rules of markdownlint
+
+    Arguments:
+      files|directories|globs          files, directories, and/or globs to lint
+
+    Options:
+      -V, --version                    output the version number
+      -c, --config <configFile>        configuration file (JSON, JSONC, TOML, or YAML)
+      --configPointer <pointer>        JSON Pointer to object within configuration file (default: "")
+      -d, --dot                        include files/folders with a dot (for example `.github`)
+      -f, --fix                        fix basic issues (does not work with STDIN)
+      -i, --ignore <file|directory|glob>  file(s) to ignore/exclude (default: [])
+      -j, --json                       write issues in json format
+      -o, --output <outputFile>        write issues to file (no console)
+      -p, --ignore-path <file>         path to file with ignore pattern(s)
+      -q, --quiet                      do not write issues to STDOUT
+      -s, --stdin                      read from STDIN (does not work with files)
+      --enable <rules...>              Enable certain rules, e.g. --enable MD013 MD041 --
+      --disable <rules...>             Disable certain rules, e.g. --disable MD013 MD041 --
+      -h, --help                       display help for command
+
+    """
+
+struct Options {
+    config: str = ""
+    pointer: str = ""
+    dot: bool = false
+    fix: bool = false
+    ignore: Vec<str> = []
+    json: bool = false
+    output: str = ""
+    ignore_path: str = ""
+    quiet: bool = false
+    stdin: bool = false
+    enable: Vec<str> = []
+    disable: Vec<str> = []
+    files: Vec<str> = []
+    version: bool = false
+    help: bool = false
+}
+
+/// A wrong command line.
+struct Usage { text: str }
+
+/// The options with their short letter and what follows them: nothing, a value or a list.
+const KNOWN: [(str, str, u8); 15] = [
+    ("config", "c", 1), ("configPointer", "", 1), ("dot", "d", 0), ("fix", "f", 0), ("ignore", "i", 1), ("json", "j", 0), ("output", "o", 1),
+    ("ignore-path", "p", 1), ("quiet", "q", 0), ("stdin", "s", 0), ("enable", "", 2), ("disable", "", 2), ("version", "V", 0), ("help", "h", 0), ("rules", "r", 1)
+]
+
+/// How the help writes an option that takes a value.
+fn hint(name: str) -> str {
+    match name {
+        "config" => "-c, --config <configFile>"
+        "configPointer" => "--configPointer <pointer>"
+        "ignore" => "-i, --ignore <file|directory|glob>"
+        "output" => "-o, --output <outputFile>"
+        "ignore-path" => "-p, --ignore-path <file>"
+        "rules" => "-r, --rules <file|directory|glob|package>"
+        _ => "--$name <rules...>"
+    }
+}
+
+fn Options.set(mut o: Options, name: str, value: str) fails { Usage } {
+    match name {
+        "config" => { o.config = value.clone() }
+        "configPointer" => { o.pointer = value.clone() }
+        "dot" => { o.dot = true }
+        "fix" => { o.fix = true }
+        "ignore" => { o.ignore.push(value.clone()) }
+        "json" => { o.json = true }
+        "output" => { o.output = value.clone() }
+        "ignore-path" => { o.ignore_path = value.clone() }
+        "quiet" => { o.quiet = true }
+        "stdin" => { o.stdin = true }
+        "enable" => { o.enable.push(value.clone()) }
+        "disable" => { o.disable.push(value.clone()) }
+        "version" => { o.version = true }
+        "help" => { o.help = true }
+        _ => { fail Usage { text: "Cannot load custom rule $value: rules in JavaScript are not supported" } }
+    }
+}
+
+fn read_options(args: [str]) -> Options fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            while i < args.len {
+                o.files.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a.len() < 2 || a.byte(0) != '-' {
+            o.files.push(a)
+            continue
+        }
+        let long = a.starts_with("--")
+        // Short options can stand together: `-jf`, `-cfile`.
+        let rest = if long { a[2..].clone() } else { a[1..].clone() }
+        while rest.len() > 0 {
+            let value = ""
+            let given = false
+            let name = rest.clone()
+            if long {
+                let e = mdlint.find(rest, b"=", 0)
+                if e is .Some(e) {
+                    name = rest[..e].clone()
+                    value = rest[e + 1..].clone()
+                    given = true
+                }
+                rest = ""
+            } else {
+                name = rest[..1].clone()
+                rest = rest[1..].clone()
+            }
+            let found: Option<(str, str, u8)> = .None
+            for k in KNOWN { if (if long { k.0 } else { k.1 }) == name { found = .Some(k.clone()) } }
+            let .Some(k) = found else { fail Usage { text: "error: unknown option '${if long { a } else { "-$name" }}'" } }
+            if k.2 == 0 {
+                o.set(k.0, "")?
+                continue
+            }
+            if !long && rest.len() > 0 {
+                value = rest
+                given = true
+                rest = ""
+            }
+            if !given {
+                if i >= args.len {
+                    fail Usage { text: "error: option '${hint(k.0)}' argument missing" }
+                }
+                value = args[i].clone()
+                i += 1
+            }
+            o.set(k.0, value)?
+            if k.2 == 2 {
+                while i < args.len && !(args[i].len > 1 && args[i].starts_with("-")) {
+                    o.set(k.0, args[i])?
+                    i += 1
+                }
+            }
+        }
+    }
+    o
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            Usage { text } => {
+                std.sys.Stdio.eprintln(text)
+                if text.starts_with("Cannot load") { 3 } else { 1 }
+            }
+            mdlint.Invalid { text } => stop("Error: $text")
+            mdlint.BadConfig { why } => stop(why)
+            std.sys.IoError { kind, path } => stop("Error: ${mdlint.why(kind)}, open '$path'")
+        }
+    }
+}
+
+fn stop(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    4
+}
+
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Usage, mdlint.Invalid, mdlint.BadConfig, std.sys.IoError } {
+    let o = read_options(std.os.args())?
+    if o.version {
+        std.sys.Stdio.write_out("$VERSION\n")?
+        return 0
+    }
+    if o.help {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    let cwd = std.sys.Fs.resolve(".")?
+    let files: Vec<str> = []
+    for f in o.files { mdlint.find_files(f, cwd, o.dot, mut files) }
+    files = ignored(move files, o, cwd)?
+    if files.len() == 0 && o.stdin && !o.fix {
+        let text = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut text)? > 0 {}
+        let config = settings(o)?
+        let out = std.bytes.Bytes.new()
+        let bad = mdlint.print(mut out, "stdin", mdlint.lint("stdin", move text, config)?, o.json)
+        return finish(o, move out, bad)
+    }
+    if files.len() == 0 || o.stdin {
+        if o.files.len() > 0 && !o.stdin { std.sys.Stdio.eprintln("No matching files found") } else { std.sys.Stdio.write_out(HELP)? }
+        return 0
+    }
+    for x in o.ignore { mdlint.leave_out(mut files, x, cwd, o.dot) }
+    let config = settings(o)?
+    if o.fix { for f in files { fix(f, config)? } }
+    files.sort_by { a, b => mdlint.compare(a, b) }
+    let out = std.bytes.Bytes.new()
+    let bad = false
+    let last = ""
+    for f in files {
+        if f == last { continue }
+        last = f.clone()
+        let text = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(f, mut text)?
+        if mdlint.print(mut out, f, mdlint.lint(f, move text, config)?, o.json) { bad = true }
+    }
+    finish(o, move out, bad)
+}
+
+/// Leaves out what the ignore file names.
+fn ignored(move files: Vec<str>, o: Options, cwd: str) -> Vec<str> needs { std.sys.Fs } fails { Usage } {
+    let path = if o.ignore_path.len() > 0 { o.ignore_path.clone() } else { ".markdownlintignore" }
+    if o.ignore_path.len() == 0 && !(std.sys.Fs.exists(path) ?? false) { return files }
+    let text = std.bytes.Bytes.new()
+    try { std.sys.Fs.read_into(path, mut text)? } catch {
+        std.sys.IoError { kind, .. } => { fail Usage { text: "Error: ${mdlint.why(kind)}, open '$path'" } }
+    }
+    mdlint.ignore(files, text.into_str_lossy(), cwd)
+}
+
+fn settings(o: Options) -> mdlint.Value needs { std.sys.Fs, std.sys.Env } fails { mdlint.BadConfig } {
+    let all = try { mdlint.configuration(o.config)? } catch {
+        mdlint.BadConfig { why } => { fail mdlint.BadConfig { why: "Cannot read or parse config file '${o.config}': $why" } }
+    }
+    let c = mdlint.point(all, o.pointer)?
+    for r in o.enable { if !mdlint.is_on(c, r) { c.set(r, .Bool(true)) } }
+    for r in o.disable { c.set(r, .Bool(false)) }
+    c
+}
+
+fn fix(path: str, config: mdlint.Value) needs { std.sys.Fs } fails { mdlint.Invalid, std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut text)?
+    let found = mdlint.lint(path, text.clone(), config)?
+    let any = false
+    for p in found { if p.fix.is_some() { any = true } }
+    if !any { return }
+    let new = mdlint.apply_fixes(text.view_of(), found)
+    if !new.view_of().eq(text.view_of()) { std.sys.Fs.write(path, new.into_vec())? }
+}
+
+fn finish(o: Options, move out: std.bytes.Bytes, bad: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if o.json && out.len() > 0 { out.push_str("\n]") }
+    let code: u8 = if bad { 1 } else { 0 }
+    if o.output.len() > 0 {
+        if out.len() > 0 { out.push_byte('\n') }
+        return try {
+            std.sys.Fs.write(o.output, out.into_vec())?
+            code
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Cannot write to output file ${o.output}: ${mdlint.why(kind)}, open '${o.output}'")
+                2
+            }
+        }
+    }
+    if out.len() > 0 && !o.quiet {
+        out.push_byte('\n')
+        std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
+    }
+    code
+}

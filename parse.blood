@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+
+/// Reads a whole document into tokens.
+namespace mdlint
+
+/// Where each line starts, and the text's end after a last line ending.
+pub fn line_starts(s: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    for i in 0..s.len { if s[i] == '\n' { out.push(i.to_u32() + 1) } }
+    out
+}
+
+/// Whether an HTML block is just a comment.
+fn is_comment(t: [u8]) -> bool {
+    if t.len < 5 || !t[..4].eq(b"<!--") || !t[t.len - 3..].eq(b"-->") { return false }
+    if t.len <= 7 { return true }
+    let c = t[4..t.len - 3]
+    c[0] != '>' && !(c.len > 1 && c[0] == '-' && c[1] == '>') && c[c.len - 1] != '-'
+}
+
+/// The tokens of `s`, whose lines end in `\n`.
+pub fn parse(s: [u8], starts: [u32]) -> Vec<Tok> {
+    let b = Parser.new(false)
+    b.blocks(s, 0, s.len)
+    b.texts(s)
+    let n = b.tree.nodes.len()
+    for i in 0..n {
+        let h = b.tree.nodes[i]
+        if h.kind != .HtmlFlow || is_comment(s[h.start.to_u64()..h.end.to_u64()]) { continue }
+        // What an HTML block holds is read once more as Markdown, by whole lines.
+        let from = h.start.to_u64()
+        while from > 0 && s[from - 1] != '\n' { from -= 1 }
+        let to = h.end.to_u64()
+        while to < s.len && s[to] != '\n' { to += 1 }
+        let x = Parser.new(true)
+        x.tree.html = true
+        x.blocks(s, from, to)
+        x.texts(s)
+        let base = b.tree.nodes.len().to_u32() - 1
+        b.tree.nodes[i].first = moved(x.tree.nodes[0].first, base)
+        b.tree.nodes[i].last = moved(x.tree.nodes[0].last, base)
+        for k in 1..x.tree.nodes.len() {
+            let y = x.tree.nodes[k]
+            y.parent = if y.parent == 0 { i.to_u32() } else { y.parent + base }
+            y.next = moved(y.next, base)
+            y.prev = NONE
+            y.first = moved(y.first, base)
+            y.last = moved(y.last, base)
+            b.tree.nodes.push(y)
+        }
+    }
+    b.tree.flatten(starts)
+}
+
+@inline
+fn moved(id: u32, by: u32) -> u32 { if id == NONE { NONE } else { id + by } }
