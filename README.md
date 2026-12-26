@@ -1,11 +1,8 @@
-# markdownlint-blood
+# markdownlint-blood: a markdownlint alternative in Blood for linting Markdown files
 
-A linter for Markdown files, written in [Blood](https://github.com/anomalyco/blood). It reads the same
-configuration as [markdownlint](https://github.com/DavidAnson/markdownlint) 0.42.2 with
-[markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli) 0.50.1, prints the same messages and
-makes the same fixes, much faster. This is an independent port, not the markdownlint project.
+markdownlint-blood is an independent port of [markdownlint](https://github.com/DavidAnson/markdownlint) 0.42.2 and [markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli) 0.50.1 written in [Blood](https://github.com/anomalyco/blood) for linting and fixing Markdown files. It supports all 53 rules, reads the same JSONC, TOML, and YAML configurations, and applies the same fixes without needing Node. This is an independent port, not the markdownlint project. Blood is pre-alpha, and so is this tool.
 
-Blood is pre-alpha, and so is this tool.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -79,6 +76,20 @@ The program is 2 MB; the original's `node_modules` takes 17 MB, without Node.
 Output was compared with the original on 566 real files with five configurations, as text and JSON, and after
 `--fix` with three: no difference. On 4,000 generated files with several configurations, a few files differed, all for
 the reasons above.
+
+## Questions
+
+### Can markdownlint-blood replace markdownlint and markdownlint-cli?
+
+It implements all 53 rules and matched markdownlint-cli on 566 real Markdown files across five configurations and three `--fix` runs, but Blood is pre-alpha and so is this tool. It does not support custom rules or configs in JavaScript, `extends` with an npm package, `markdownlint_*` environment variables, extended globs like `+(a|b)`, or regex lookaround and backreferences in rule options.
+
+### How fast is markdownlint-blood compared to markdownlint-cli?
+
+In approximate benchmarks measured by this project on an Apple silicon Mac (middle of three runs with `--quiet`, against markdownlint-cli on Node 26), linting 566 files, 4.4 MB took 0.28 s and 16 MB versus 5.3 s and 313 MB. Linting a single 4.3 MB file took 0.26 s and 93 MB versus 13 s and 1517 MB, and the binary is 2 MB compared to 17 MB of `node_modules` without Node.
+
+### Which markdownlint config files and inline comments does markdownlint-blood support?
+
+It reads `.markdownlint.jsonc`, `.markdownlint.json`, `.markdownlint.yaml`, `.markdownlint.yml`, `.markdownlintrc`, TOML configurations, and `.markdownlintignore`. Inline comments such as `markdownlint-disable`, `enable`, `capture`, `restore`, `disable-line`, `disable-next-line`, `disable-file`, `enable-file`, and `configure-file` also work.
 
 ## Licence
 
